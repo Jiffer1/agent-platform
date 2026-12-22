@@ -5,7 +5,7 @@
 ## MVP
 
 - 提交任务并创建 Run。
-- 查询 Run 状态：`queued`、`running`、`succeeded`、`failed`。
+- 查询 Run 状态：`queued`、`running`、`retrying`、`blocked`、`succeeded`、`failed`。
 - 在后台执行一个可重复验证的任务。
 - 持久化执行结果或失败信息，供客户端查询。
 

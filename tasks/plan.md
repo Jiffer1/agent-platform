@@ -11,7 +11,7 @@
 - `POST /runs` 接受任务输入，返回 HTTP 202、Run ID 和初始状态 `queued`。
 - `GET /runs/{id}` 返回状态、时间戳和结果或简要错误；未知 ID 返回 404。
 - `POST /runs/{id}/retry` 为失败的 Run 创建关联的新 Run，复制任务输入并原子写入新的 Outbox 事件，原 Run 保留其终态和执行历史。具体请求幂等性及错误响应在 T01 确定。
-- 状态转换为 `queued -> running -> succeeded | failed`。终态不可被普通更新覆盖，领取任务必须保持原子性。
+- Run 使用六种状态：`queued`、`running`、`retrying`、`blocked`、`succeeded`、`failed`。终态不可被普通更新覆盖，领取任务必须保持原子性。
 - 后台执行器通过明确的输入和输出契约调用任务处理逻辑。初期提供确定性成功及失败任务。
 
 这些是待设计评审的提案，评审后将接口及存储操作写入可供各 worktree 共享的契约。
@@ -27,6 +27,20 @@
 | 数据库与 Redis 的可靠投递 | Transactional Outbox | 已由使用者确认。提交任务时在一个 PostgreSQL 事务中创建 Run 和待投递事件；独立投递器发送 Redis 消息，失败后重试。Worker 通过原子领取防止重复消息造成重复执行。 |
 | Worker 中断语义 | 调用结果无法确认时标记失败并由用户主动重试 | 已由使用者确认。前端提供重试按钮，由用户决定是否再次执行；何时允许自动恢复仍待评审。 |
 | 人工重试的 Run 身份 | 创建新 Run 并通过 `retry_of_run_id` 关联原 Run | 已由使用者确认。每次执行保留独立的状态、时间戳及结果，原 Run 保留终态。 |
+| Run 生命周期 | `queued`、`running`、`retrying`、`blocked`、`succeeded`、`failed` | 已由使用者确认六种状态；具体安全重试条件、重试上限及 blocked 的恢复方式在 T01 评审。 |
+
+## Run 生命周期
+
+| 状态 | 含义 |
+| --- | --- |
+| `queued` | 等待后台执行。 |
+| `running` | Worker 已领取并正在执行。 |
+| `retrying` | 发生允许自动重试的暂时性故障，等待再次调度。 |
+| `blocked` | 等待外部条件恢复，例如余额不足。 |
+| `succeeded` | 执行成功，结果已保存。 |
+| `failed` | 执行最终失败，或外部调用结果无法确认；允许用户主动创建新的 Run。 |
+
+拟定的合法转换：`queued -> running`；`running -> succeeded | failed | retrying | blocked`；`retrying -> queued | failed`；`blocked -> queued | failed`。`succeeded` 和 `failed` 为终态。自动重试仅用于能够安全重试的故障，重新调度需与相应状态更新可靠地持久化。外部调用结果无法确认时进入 `failed`，由用户选择是否创建新的 Run。恢复 `blocked` Run 的触发方式待评审。
 
 ## 执行路径
 
