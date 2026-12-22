@@ -109,3 +109,13 @@ T07a 已合并，T08 调整为先行工具并发执行基础（T08a）、流式 
 验收结果：Python 3.12、PostgreSQL 16、Redis 7.4 环境中完整测试套件 112 项全部通过，无跳过项，`pip check` 通过。新增 5 项独立测试，覆盖参数及错误分类、异步并发与结果顺序、同步和异步混合执行、顺序约束、超时及取消后的资源释放。独立示例返回 5 和 30。全量测试出现 1 条既有 Starlette/AnyIO 弃用警告。
 
 T08a 不改变 Worker 单 Run 模型、ModelProvider 流式协议、Run 状态机或存储接口。完成后合并至 `main`，再开发 T08b 模型原生 Function Calling；T08c 接入 Agent Runtime 多轮执行、工具事件及最终结果汇总。
+
+## T08b — 流式 Function Calling 模型协议
+
+**依赖：** T08a 已验收并合并。建议分支 `feat/model-tool-calling`，从最新 `main` 创建独立 worktree。
+
+- [ ] 扩展服务商无关的 ModelRequest、历史消息和 ModelCompleted，复用 T08a ToolDefinition、ToolCall、ToolResult，支持可选工具定义、assistant 调用历史、关联 ID 的 tool 结果以及 `tool_calls` 结束原因；保持原有文本模型调用兼容，并验证公共 Run 输入不能提交服务端内部工具定义或伪造工具结果历史。
+- [ ] 扩展 OpenAI-compatible 适配器，支持工具请求和调用/结果消息序列化，按调用索引可靠组装交错的流式工具增量，在收到正常 `tool_calls` 结束及 `[DONE]` 并通过格式校验后交付完整调用列表；保留文本增量和使用量，处理缺失或冲突的 ID、非法参数 JSON、未完成调用、异常和断流，绝不交付半截工具调用。
+- [ ] 使用模拟流式 HTTP 服务验证单工具与多工具交错增量、文本与工具调用共存、工具结果回填请求、正常文本兼容、非法和中断响应；验证原 Run 输入、模型、Worker 和 SSE 回归测试。提供独立的模型协议验证示例及可选真实兼容模型验证命令，补充契约与测试记录。
+
+T08b 不注册或实际执行模型请求的工具，不引入多轮 Runtime 和工具 SSE 事件；T08c 将完成这些运行时集成。
