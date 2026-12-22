@@ -65,7 +65,7 @@ def test_fragmented_text_messages_and_usage():
         assert str(request.url) == "https://example.test/v1/chat/completions"
         assert request.headers["Authorization"] == "Bearer secret-test-key"
         assert json.loads(request.content) == {
-            "model": "test-model", "stream": True,
+            "model": "test-model", "stream": True, "max_tokens": 2048,
             "messages": [message.model_dump() for message in REQUEST.messages],
             "stream_options": {"include_usage": True},
         }

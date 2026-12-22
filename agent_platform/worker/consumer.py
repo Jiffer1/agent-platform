@@ -110,7 +110,13 @@ class Worker:
                     error=RunError(code="execution_uncertain", message="Execution result is unknown"),
                 )
                 logger.warning("Task execution failed unexpectedly")
-            if self.store.finish(
+            if (isinstance(outcome, ExecutionFailure) and outcome.kind == "blocked"
+                    and outcome.error.code == "quota_exhausted"):
+                # The checkpoint and blocked Run already committed during admission.
+                if self.events:
+                    safely_notify(self.events.status, self.store.get(run_id))
+                self._ack(message_id)
+            elif self.store.finish(
                 run_id, claim.token, outcome,
                 max_attempts=self.settings.max_attempts,
                 retry_delay_seconds=self.settings.retry_delay_seconds,

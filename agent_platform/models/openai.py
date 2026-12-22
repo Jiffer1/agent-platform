@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import httpx
 from agent_platform.config import ModelSettings
+from agent_platform.context import ContextSettings
 from agent_platform.models import (
     AssistantToolMessage, ModelCompleted, ModelError, ModelEvent, ModelRequest,
     ModelUsage, TextDelta, ToolResultMessage,
@@ -191,6 +192,7 @@ class OpenAICompatibleProvider:
                 "model": self.settings.model,
                 "messages": _request_messages(request),
                 "stream": True,
+                "max_tokens": ContextSettings().output_tokens,
             }
             if request.tools:
                 payload["tools"] = [{"type": "function", "function": tool.model_dump()} for tool in request.tools]

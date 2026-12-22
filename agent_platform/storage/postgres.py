@@ -10,6 +10,7 @@ from agent_platform.contracts import (
     ExecutionFailure, ExecutionSuccess, OutboxClaim, OutboxEvent, RunClaim,
     RunConflict, RunError, RunInput, RunNotFound, RunRecord, RunStatus,
 )
+from agent_platform.storage import quota, waiting
 from agent_platform.storage.checkpoint import recover
 from agent_platform.storage.schema import outbox, runs
 from agent_platform.events import safely_notify
@@ -38,6 +39,8 @@ def _create_run(connection: Connection, input: RunInput, *,
                 user_id: UUID | None = None,
                 conversation_id=None, message_no=None,
                 retry_of_run_id: UUID | None = None, request_id: UUID | None = None) -> RunRecord:
+    if user_id:
+        quota.admit(connection, user_id)
     now = _now(connection)
     row = connection.execute(
         insert(runs).values(
@@ -165,6 +168,8 @@ class PostgresRunStore:
             now = _now(connection)
             if not _valid_claim(row, token, now):
                 return False
+            if isinstance(outcome, ExecutionFailure):
+                waiting.settle_pending(connection, run_id)
             values = {
                 "claim_token": None, "claim_expires_at": None,
                 "result": None, "error": None, "next_attempt_at": None,
@@ -183,7 +188,12 @@ class PostgresRunStore:
                 values.update(status=RunStatus.SUCCEEDED, result=outcome.result)
             else:
                 values.update(status=RunStatus.FAILED, error=outcome.error.model_dump(mode="json"))
-                if outcome.kind == "safe_retry" and row["attempt"] - row["recovery_count"] < max_attempts:
+                failures = row["attempt"] - row["recovery_count"]
+                if outcome.kind == "safe_retry" and row["input"]["task"] == "agent":
+                    failures = connection.scalar(text("""
+                        SELECT (progress->>'first_failures')::int FROM checkpoints WHERE run_id=:id
+                    """), dict(id=run_id)) or failures
+                if outcome.kind == "safe_retry" and failures < max_attempts:
                     values.update(status=RunStatus.RETRYING, finished_at=None,
                                   next_attempt_at=now + timedelta(seconds=retry_delay_seconds))
                 elif outcome.kind == "blocked":
@@ -205,6 +215,7 @@ class PostgresRunStore:
             restored = []
             now = _now(connection)
             for rid in expired:
+                waiting.settle_pending(connection, rid)
                 if recover(connection, rid, now):
                     connection.execute(update(runs).where(runs.c.id == rid).values(
                         status=RunStatus.QUEUED, claim_token=None, claim_expires_at=None,
@@ -231,14 +242,15 @@ class PostgresRunStore:
             ).scalars().all()
             now = _now(connection)
             records = [self._requeue(connection, run_id, now) for run_id in due]
+            records.extend(waiting.scan(connection, limit, self._requeue, _record))
         for record in records:
             self._notify(record)
-        return len(due)
+        return len(records)
 
     def resume(self, run_id: UUID) -> RunRecord:
         with self.engine.begin() as connection:
             row = _require_run(connection, run_id)
-            if row["status"] != RunStatus.BLOCKED:
+            if row["status"] != RunStatus.BLOCKED or row["error"]["code"] == "quota_exhausted":
                 raise RunConflict("run is not blocked")
             record = self._requeue(connection, run_id, _now(connection))
         self._notify(record)

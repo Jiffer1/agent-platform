@@ -14,6 +14,8 @@ T02 提供 `agent_platform.storage.create_storage_engine()`、`PostgresRunStore(
 
 ## HTTP 契约
 
+以下早期示例省略认证头与后续新增的响应字段。所有业务请求遵循 T11 登录契约，租约恢复以 T10 为准，额度阻塞以 T12 为准。
+
 `POST /runs` 接受 JSON，例如：
 
 ```json
@@ -75,7 +77,7 @@ T02 提供 `agent_platform.storage.create_storage_engine()`、`PostgresRunStore(
 - safe_retry 仅用于明确尚未产生外部副作用的暂时性故障，默认最多 3 次执行（含首次）。达到上限转 failed，否则原子转 retrying 并记录下次执行时间（默认 30 秒）。schedule_retries 定期扫描到期记录，原子转 queued 并产生新的 Outbox 事件，每个事件有独立 UUID。
 - blocked 保存原因并清除租约。MVP 由受信任的运维调用 resume 明确确认外部条件恢复，原子转 queued 并生成 Outbox 事件。无需公开恢复 HTTP 接口。重复恢复或其他非法状态转换抛 RunConflict，未知记录抛 RunNotFound。blocked 和 retrying 也可通过 fail_waiting 结束为 failed。
 - Worker 在执行中每隔租约时长的三分之一续约。expire_claims 定期扫描过期 running，原子转 failed，记录 error.code 为 execution_uncertain，由用户人工重试。过期 Worker 的写入被拒绝。无论是否实际发出外部调用，过期 running 均保守处理。
-- echo 返回 payload，fail 返回确定性失败，retry 首次返回 safe_retry、后续成功，block 首次返回 blocked、运维恢复后成功。agent 由 Agent Runtime 通过 `ModelProvider` 执行一次模型请求。TaskExecutor 输入为 RunInput 和当前 attempt，输出为成功 JSON 值或带分类的错误。
+- echo 返回 payload，fail 返回确定性失败，retry 首次返回 safe_retry、后续成功，block 首次返回 blocked、运维恢复后成功。agent 由 Agent Runtime 通过 `ModelProvider` 执行多轮模型请求。TaskExecutor 输入为 RunInput 和当前 attempt，输出为成功 JSON 值或带分类的错误。
 
 ## Redis Streams
 
@@ -181,3 +183,7 @@ GET /runs/{id}/steps 返回本人 Run 的步骤数组，按 seq 升序，offset 
 仅在租约过期、有有效 Checkpoint、全部 Step 已确认且预算允许时，扫描器才可将 running 原子转 queued 并写 Outbox。无可靠进度或存在未确认外部调用时仍按 execution_uncertain 失败。Checkpoint 引用初始 Run 及已完成 Step ID，记录阶段、待调用、轮次、重试、工具计数、配置和原始截止时间。工具结果以 Run 行锁串行合并。新 Worker 校验配置，用确定性历史选择和已保存结果重建上下文，只发起剩余操作。工具实现或上下文算法不兼容变动需提升 checkpoint 配置版本。人工重试创建新 Run。
 
 RunRecord.recovery_count 是累计自动恢复次数。新领取后发送 run.recovered，客户端按 attempt 丢弃旧事件，重新查询 steps，按轮次和调用 ID 去重。终态仍以 Run 为准。默认允许两次自动恢复，等待时间计入 deadline。
+
+## T12 额度
+
+[额度接口与账本](quota.md) 记录使用和校正。限制包括全部非终态任务，满额提交返回 429。每次模型请求原子预占与写入 Step，max_tokens 与上下文预留一致。余额不足时同一事务保存剩余时间、所需额度和 blocked 状态（quota_exhausted），不产生模型 Step。Worker 扫描符合条件的记录，恢复截止时间并原子入队，实际请求前再次核对。累计等待超过 AGENT_QUOTA_MAX_BLOCK_SECONDS（默认 86400）转 failed，错误 quota_wait_timeout。额度阻塞不允许直接运维 resume。恢复后的 attempt 增加，recovery_count 只统计租约故障恢复。

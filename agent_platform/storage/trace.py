@@ -6,7 +6,8 @@ from uuid import uuid4
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from agent_platform.storage import checkpoint
+from agent_platform.models import ModelError
+from agent_platform.storage import checkpoint, quota, waiting
 from agent_platform.storage.postgres import _locked_run, _now, _valid_claim
 
 
@@ -27,25 +28,37 @@ class Journal:
         return row
 
     def start(self, number, request, name, provider=None):
-        model = provider is not None
-        step = uuid4()
         with self.engine.begin() as conn:
-            row = self.lock(conn)
-            cp = checkpoint.load(conn, self.run_id)
-            if (not cp or cp["deadline"] <= _now(conn) or cp["progress"]["round"] != number
-                    or cp["phase"] not in (("model","retry") if model else ("tools",))):
-                raise RuntimeError("invalid execution boundary")
-            conn.execute(text("""
-                INSERT INTO steps(id,run_id,seq,attempt,round,request_no,kind,call_id,
-                                  name,provider,status,request)
-                SELECT :id,:run,count(*)+1,:attempt,:round,
-                    CASE WHEN :model THEN count(*) FILTER (WHERE round=:round AND kind='model')+1 END,
-                    :kind,:call,:name,:provider,'running',CAST(:request AS jsonb)
-                FROM steps WHERE run_id=:run
-            """), dict(id=step, run=self.run_id, attempt=row["attempt"], round=number,
-                       model=model, kind="model" if model else "tool",
-                       call=None if model else request.id, name=name, provider=provider,
-                       request=request.model_dump_json()))
+            step = self._start(conn, number, request, name, provider)
+        if step is None:
+            raise ModelError("blocked", "quota_exhausted", "Insufficient token quota")
+        return step
+
+    def _start(self, conn, number, request, name, provider):
+        step = uuid4()
+        model = provider is not None
+        row = self.lock(conn)
+        cp = checkpoint.load(conn, self.run_id)
+        if (not cp or cp["deadline"] <= _now(conn) or cp["progress"]["round"] != number
+                or cp["phase"] not in (("model","retry") if model else ("tools",))):
+            raise RuntimeError("invalid execution boundary")
+        if model:
+            required = quota.reserve(conn, row["user_id"], step, request, name)
+            self.lock(conn)
+            if required:
+                waiting.pause(conn, self.run_id, required, _now(conn))
+                return None
+        conn.execute(text("""
+            INSERT INTO steps(id,run_id,seq,attempt,round,request_no,kind,call_id,
+                              name,provider,status,request)
+            SELECT :id,:run,count(*)+1,:attempt,:round,
+                CASE WHEN :model THEN count(*) FILTER (WHERE round=:round AND kind='model')+1 END,
+                :kind,:call,:name,:provider,'running',CAST(:request AS jsonb)
+            FROM steps WHERE run_id=:run
+        """), dict(id=step, run=self.run_id, attempt=row["attempt"], round=number,
+                   model=model, kind="model" if model else "tool",
+                   call=None if model else request.id, name=name, provider=provider,
+                   request=request.model_dump_json()))
         return step
 
     def finish(self, step, result, error=None):
@@ -70,6 +83,9 @@ class Journal:
                        error=encode(error), usage=encode((result or {}).get("usage")),
                        step=step, run=self.run_id, attempt=self.claim.run.attempt)).mappings().first()
             if saved:
+                if saved["kind"] == "model":
+                    quota.settle(conn, saved)
+                self.lock(conn)
                 checkpoint.advance(conn, saved)
             else:
                 prior = conn.execute(text("""

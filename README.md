@@ -295,3 +295,5 @@ Invoke-RestMethod "$base/conversations/$($chat.id)/messages"
 使用 `Invoke-RestMethod "$base/runs/$($run.id)/steps?offset=0&limit=50"` 查询模型各轮、重试及工具记录。详见 [Trace 字段](tasks/contracts.md#t09-执行记录)。
 
 Worker 自动扫描过期租约，按 [Checkpoint 契约](tasks/contracts.md#t10-断点恢复) 接续。可用 `python -m pytest tests/test_checkpoint.py -q` 验证真实 Worker 中断、部分工具完成和终态前恢复。通过 AGENT_RUNTIME_MAX_RECOVERIES 限制自动恢复次数。
+
+使用 `Invoke-RestMethod "$base/quota"` 查看个人可用额度，`/quota/ledger` 查看每次模型调用的预占、结算及成本来源。管理员配置、估算与校正方法见 [额度说明](tasks/quota.md)。示例价格仅为占位值。新用户默认每天 10 万 Token，最多同时保留 20 个活跃任务。
