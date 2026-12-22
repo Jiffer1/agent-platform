@@ -5,6 +5,7 @@ from time import monotonic, sleep
 from pydantic import NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from agent_platform.context import ContextManager
 from agent_platform.contracts import ExecutionFailure, ExecutionSuccess, RunError
 from agent_platform.events import EventSink, safely_notify
 from agent_platform.models import (
@@ -33,7 +34,8 @@ def _check_time(deadline: float) -> None:
 
 class AgentRuntime:
     def __init__(self, provider: ModelProvider, tools: ToolExecutor | None = None,
-                 limits: RuntimeSettings | None = None):
+                 limits: RuntimeSettings | None = None, context: ContextManager | None = None):
+        self.context = context or ContextManager()
         self.provider = provider
         self.tools = tools
         self.limits = limits or RuntimeSettings()
@@ -104,7 +106,7 @@ class AgentRuntime:
                 if publish is not None:
                     safely_notify(publish, kind, {"round": number, **data})
 
-            current = ModelRequest(messages=history, tools=definitions)
+            current = self.context.select(ModelRequest(messages=history, tools=definitions))
             text, completed = self._model_round(current, number, emit, deadline)
             tokens = completed.usage.model_dump() if completed.usage else None
             emit("model.completed", finish_reason=completed.reason, usage=tokens)

@@ -36,6 +36,8 @@ runs = Table(
     "runs", metadata,
     Column("id", Uuid, primary_key=True),
     Column("user_id", Uuid, ForeignKey("users.id"), index=True),
+    Column("conversation_id", Uuid),
+    Column("message_no", Integer),
     Column("input", JSONB, nullable=False),
     Column("status", String(16), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),

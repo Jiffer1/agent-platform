@@ -5,6 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from agent_platform.api import conversations
 from agent_platform.api.auth import CurrentUser, csrf, current_user, router
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response, StreamingResponse
@@ -27,6 +28,7 @@ async def lifespan(app: FastAPI):
     engine = create_storage_engine()
     settings = Settings()
     redis = event_client(settings)
+    app.state.cache = redis
     app.state.event_settings = settings
     app.state.run_store = PostgresRunStore(engine, RunEventPublisher(redis, settings).status)
     try:
@@ -38,6 +40,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Agent Platform", lifespan=lifespan, dependencies=[Depends(csrf)])
 app.include_router(router)
+app.include_router(conversations.router)
+
+
+@app.exception_handler(RunConflict)
+async def busy(request, error):
+    return Response('{"detail":"conversation busy"}', status_code=409, media_type="application/json")
 
 
 def get_run_store(request: Request) -> RunStore:
@@ -148,5 +156,5 @@ def retry_run(
     except RunNotFound as error:
         raise HTTPException(status_code=404, detail="run not found") from error
     except RunConflict as error:
-        raise HTTPException(status_code=409, detail="run is not failed") from error
+        raise HTTPException(status_code=409, detail=str(error)) from error
     return RunAccepted(id=record.id)

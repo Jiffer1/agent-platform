@@ -61,6 +61,8 @@ class RunAccepted(BaseModel):
 
 
 class RunRecord(BaseModel):
+    conversation_id: UUID | None = None
+    message_no: int | None = None
     user_id: UUID | None = None
     id: UUID
     input: RunInput

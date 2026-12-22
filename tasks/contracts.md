@@ -163,3 +163,11 @@ Worker 为每个 agent Run 注入静态工具定义。每轮完整收到工具�
 ## T11 登录与所有权
 
 [认证契约](auth.md) 适用于全部业务接口。POST /auth/register 和 /auth/login 设置 HttpOnly Cookie，GET /auth/me 返回 id、username、role，POST /auth/logout 撤销。写请求必须带 X-CSRF-Protection: 1。同源浏览器自动携带 Cookie。未登录返回 401，其他用户资源与无归属历史记录返回 404。管理员也受内容归属约束。RunRecord 增加 user_id，服务端从登录会话确定，派生资源通过父 Run 或 Conversation 授权。
+
+## T08d 会话
+
+登录后 POST /conversations 传 {"title":"可选标题"} 创建会话（201）。GET /conversations 按创建时间倒序，GET /conversations/{id} 返回 id、title、created_at、version。GET /conversations/{id}/messages 按 seq 升序返回 role、content、created_at、最新 run_id、status、error 和 original_run_id。列表均为数组，offset 从 0 开始，limit 默认 50，最大 100。POST /conversations/{id}/runs 传 {"content":"提问"} 返回 202 RunAccepted。未授权资源返回 404。
+
+同一会话只允许一个活跃任务（冲突 409）。提交锁定会话，在同一事务内保存用户消息、快照、Run 与 Outbox。完成事务原子追加助手回答。RunRecord 包含 conversation_id 和 message_no。仅允许重试最后未成功回答的问题，复用原快照和用户消息。相同幂等键优先返回已有重试。历史接口读取数据库，按用户、会话与消息版本预热 Redis 成功轮次缓存，版本变更立即失效，TTL 默认 900 秒，缓存故障回源。
+
+API 固定初始快照，Runtime 在各轮动态移除最早的完整问答对，保留系统提示、当前输入及工具链。输入按序列化 UTF-8 字节数（含工具定义）加每条消息及工具 16、固定 32 估算，预留输出 2048，总窗口默认 32768。估算可能偏离实际分词，按模型调整 API 与 Worker 一致的 AGENT_CONTEXT_*。必要内容超限返回 422，执行中超限以 context_limit_exceeded 失败。

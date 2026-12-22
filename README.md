@@ -280,3 +280,14 @@ Worker 启动时自动注册服务端的 `add` 工具。按 T07 的方式提交�
 ```
 
 `.env.example` 的 `AGENT_RUNTIME_` 配置分别控制逻辑轮数、工具总调用数、后续每轮额外重试次数、运行秒数、线性退避基数（秒）、工具并发与单工具超时（秒）。修改后重启 Worker。运行预算按单调时钟检查，已开始的同步调用可能晚于截止时间退出。客户端按 attempt、round 区分中间文本与最终回答，完整结果通过 Run 查询校正。
+
+## 连续对话
+
+登录后使用同一个 WebSession，等待 Run 成功再向相同会话提交下一条。独立会话可并行执行。详见 [上下文及分页](tasks/contracts.md#t08d-会话)。
+
+```powershell
+$chat = Invoke-RestMethod "$base/conversations" -Method Post -ContentType application/json -Body '{}'
+$run = Invoke-RestMethod "$base/conversations/$($chat.id)/runs" -Method Post -ContentType application/json -Body '{"content":"Calculate 2+3"}'
+Invoke-RestMethod "$base/runs/$($run.id)"
+Invoke-RestMethod "$base/conversations/$($chat.id)/messages"
+```

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from collections.abc import Callable
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, or_, select, update
+from sqlalchemy import func, insert, or_, select, update, text
 from sqlalchemy.engine import Connection, Engine, RowMapping
 
 from agent_platform.contracts import (
@@ -26,13 +26,21 @@ def _enqueue(connection: Connection, run_id: UUID, now: datetime) -> None:
     connection.execute(insert(outbox).values(id=uuid4(), run_id=run_id, created_at=now))
 
 
+def lock_chat(conn, cid, seq):
+    version = conn.scalar(text("SELECT version FROM conversations WHERE id=:id FOR UPDATE"), dict(id=cid))
+    if version != seq or conn.scalar(select(runs.c.id).where(
+            runs.c.conversation_id == cid, runs.c.status.not_in(["succeeded", "failed"]))):
+        raise RunConflict("conversation advanced or busy")
+
+
 def _create_run(connection: Connection, input: RunInput, *,
                 user_id: UUID | None = None,
+                conversation_id=None, message_no=None,
                 retry_of_run_id: UUID | None = None, request_id: UUID | None = None) -> RunRecord:
     now = _now(connection)
     row = connection.execute(
         insert(runs).values(
-            id=uuid4(), user_id=user_id, input=input.model_dump(mode="json"), status=RunStatus.QUEUED,
+            id=uuid4(), user_id=user_id, conversation_id=conversation_id, message_no=message_no, input=input.model_dump(mode="json"), status=RunStatus.QUEUED,
             created_at=now, retry_of_run_id=retry_of_run_id, retry_request_id=request_id,
         ).returning(runs)
     ).mappings().one()
@@ -102,7 +110,10 @@ class PostgresRunStore:
             ).mappings().one_or_none()
             if existing is not None:
                 return _record(existing)
+            if original["conversation_id"]:
+                lock_chat(connection, original["conversation_id"], original["message_no"])
             record = _create_run(connection, RunInput.model_validate(original["input"]),
+                                 conversation_id=original["conversation_id"], message_no=original["message_no"],
                                  user_id=original["user_id"], retry_of_run_id=run_id, request_id=request_id)
         self._notify(record)
         return record
@@ -159,6 +170,15 @@ class PostgresRunStore:
                 "finished_at": now,
             }
             if isinstance(outcome, ExecutionSuccess):
+                if cid := row["conversation_id"]:
+                    seq = connection.scalar(text("""
+                        UPDATE conversations SET version=version+1 WHERE id=:id AND version=:seq
+                        RETURNING version
+                    """), dict(id=cid, seq=row["message_no"]))
+                    connection.execute(text("""
+                        INSERT INTO messages(conversation_id,seq,role,content,run_id)
+                        VALUES (:id,:seq,'assistant',:content,:run)
+                    """), dict(id=cid, seq=seq, content=outcome.result["text"], run=run_id))
                 values.update(status=RunStatus.SUCCEEDED, result=outcome.result)
             else:
                 values.update(status=RunStatus.FAILED, error=outcome.error.model_dump(mode="json"))
