@@ -25,9 +25,9 @@
 
 **依赖：** T02。与 T04 并行。
 
-- [ ] 实现 `POST /runs`，校验输入，在一个事务中创建 Run 和 Outbox 事件，返回 HTTP 202、唯一 Run ID 和 queued 状态。
-- [ ] 实现 `GET /runs/{id}`，返回约定响应，未知 ID 返回 404，错误输入返回明确的 4xx。
-- [ ] 实现 `POST /runs/{id}/retry`，对失败的 Run 创建关联的新 queued Run 及 Outbox 事件，原 Run 保留终态；验证 HTTP 集成测试覆盖提交、查询和重试。
+- [x] 实现 `POST /runs`，校验输入，在一个事务中创建 Run 和 Outbox 事件，返回 HTTP 202、唯一 Run ID 和 queued 状态。
+- [x] 实现 `GET /runs/{id}`，返回约定响应，未知 ID 返回 404，错误输入返回明确的 4xx。
+- [x] 实现 `POST /runs/{id}/retry`，对失败的 Run 创建关联的新 queued Run 及 Outbox 事件，原 Run 保留终态；验证 HTTP 集成测试覆盖提交、查询和重试。
 
 ## T04 — 后台执行器
 
