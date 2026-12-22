@@ -1,0 +1,107 @@
+x-shared: &shared
+  AGENT_DATABASE_URL: postgresql+psycopg://agent:${POSTGRES_PASSWORD:?Set a URL-safe database password}@db:5432/agent
+  AGENT_REDIS_URL: redis://redis:6379/0
+  AGENT_REDIS_STREAM: ${AGENT_REDIS_STREAM:-agent:runs}
+  AGENT_LEASE_SECONDS: ${AGENT_LEASE_SECONDS:-60}
+
+x-process: &process
+  image: ${COMPOSE_PROJECT_NAME}-backend:local
+  pull_policy: never
+  restart: unless-stopped
+  env_file:
+    - path: ./deploy/settings.env
+      required: false
+  environment: *shared
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_DB: agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a URL-safe database password}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "agent", "-d", "agent"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - streams:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: ${COMPOSE_PROJECT_NAME}-backend:local
+    build:
+      context: .
+      target: backend
+    pull_policy: build
+    environment: *shared
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *process
+    environment:
+      <<: *shared
+      AGENT_COOKIE_SECURE: ${AGENT_COOKIE_SECURE:-false}
+    command: ["python", "-m", "uvicorn", "agent_platform.api.main:app", "--host", "0.0.0.0",
+              "--port", "8000", "--forwarded-allow-ips", "*"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready',timeout=3)"]
+      interval: 10s
+      start_period: 20s
+      start_interval: 2s
+      timeout: 5s
+      retries: 5
+
+  dispatcher:
+    <<: *process
+    command: ["python", "-m", "agent_platform.dispatcher"]
+
+  worker:
+    <<: *process
+    command: ["python", "-m", "agent_platform.worker"]
+    environment:
+      <<: *shared
+      AGENT_MODEL_BASE_URL: ${AGENT_MODEL_BASE_URL:-https://api.openai.com/v1}
+      AGENT_MODEL_API_KEY: ${AGENT_MODEL_API_KEY:-}
+      AGENT_MODEL_MODEL: ${AGENT_MODEL_MODEL:-}
+
+  web:
+    build:
+      context: .
+      target: web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${WEB_PORT:-57880}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  postgres:
+  streams:
