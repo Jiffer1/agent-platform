@@ -216,3 +216,7 @@ AGENT_EVENT_READ_BATCH=100
 ```
 
 端到端断网用例只切断专用测试栈的 Redis TCP 连接，验证模型在 Redis 不可用时完整完成、故障恢复后没有重复模型调用、终态通知可由 PostgreSQL 兜底，并修复遗漏的终态事件 TTL。详细事件结构及恢复规则见 [T07a 共享契约](tasks/contracts.md#t07a-run-实时事件与-sse)。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。
