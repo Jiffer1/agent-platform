@@ -110,9 +110,10 @@ git worktree list
 | T08a 工具并发执行基础 | `feat/tool-execution` | T07a | 统一工具契约、静态注册、有界并发执行及独立验证。 |
 | T08b 流式 Function Calling | `feat/model-tool-calling` | T08a | 模型接口及 OpenAI-compatible 适配器支持结构化工具调用与结果消息。 |
 | T08c Agent 多轮执行 | `feat/agent-tool-loop` | T08a、T08b | 单 Run 支持限步的模型与工具多轮交互，并发布工具执行事件。 |
-| T08d 会话与上下文管理 | `feat/conversation-context` | T08c | 支持多个独立对话、跨 Run 的历史消息持久化、Token 滑动窗口及 Run 内动态上下文控制。 |
+| T08d 会话与上下文管理 | `feat/conversation-context` | T08c、T11 | 支持多个用户的独立对话、跨 Run 历史持久化、Token 滑动窗口及 Run 内动态上下文控制。 |
 | T09 执行记录 | `feat/agent-run-trace` | T08c、T08d 的会话关联契约 | 查询执行步骤、模型使用量及工具结果，保留失败记录。 |
 | T10 Checkpoint | `feat/agent-checkpoint` | T08c、T09 | 持久化可恢复的执行进度；不确定的外部调用继续遵循人工重试策略。 |
+| T11 用户身份与资源隔离 | `feat/user-auth` | T08b（可与 T08c 并行，集成前同步共享接口） | 用户名密码认证、Session 及 Run 用户归属；为 T08d 提供身份和访问控制契约。 |
 
 ### T07 Agent Runtime 执行契约
 
@@ -237,6 +238,8 @@ T06/T07 顺序开发。T08a 先行并独立验收后，T08b 基于统一工具�
 已由使用者确认登录状态采用服务端 Session + Cookie。建议 PostgreSQL 保存随机登录会话凭据的哈希、用户关联、有效期及撤销状态，支持注销后服务端失效；Redis 可作为缓存但不能成为 PostgreSQL Run 查询兜底所必需的依赖。浏览器同源 API 与 SSE 使用 HttpOnly、Secure（HTTPS 部署）、SameSite Cookie，写操作实施 CSRF 保护；登录生成新会话凭据，SSE 在连接建立时校验用户身份与资源归属，长连接遵守会话过期和撤销。登录会话与 Agent Conversation 属于不同领域对象。具体有效期、注销行为与账户重置策略待实现契约细化。
 
 已由使用者确认首版每个个人用户是独立租户，以内部 `user_id` 作为资源归属标识，不引入团队工作空间、成员关系和跨用户共享。Conversation、Run、Message、Step、Checkpoint、缓存及实时事件均须通过明确的归属关系与该用户关联；提交、查询、重试、历史读取及 SSE 订阅校验当前认证用户的资源访问权限。后续如有协作需求再扩展团队/工作空间。具体数据库归属约束及存储隔离方式待评审。
+
+已由使用者确认共享 PostgreSQL 数据库和数据表，通过 `user_id` 实现数据隔离，所有业务资源访问由服务端校验归属。由认证 Session 解析可信用户身份，统一在 API/服务层及带归属条件的存储查询中执行访问控制；直属资源（例如 Conversation、Run）保存必要的所有者标识，派生资源（Message、Step、Checkpoint）通过父级关联约束校验归属。Conversation 与 Run 的用户归属必须一致，缓存和 SSE 仅在确认所有权后读取。Worker 从持久化 Run 取得可信归属，消息队列中的客户端可控标识不能作为授权凭据。未明确归属的既有测试/迁移 Run 不向已登录用户任意归属或公开暴露；任何回填须有明确来源。T11 先建立用户与 Run 权限基础，T08d/T09/T10 在新增资源时复用该契约。
 
 ### Agent 配置模式
 
