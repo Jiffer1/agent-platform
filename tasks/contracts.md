@@ -10,6 +10,8 @@ Python 3.12、FastAPI、Pydantic、SQLAlchemy 2 同步接口、psycopg 3、Alemb
 - T02 在 `agent_platform/storage/` 和 `migrations/` 实现数据库存储和迁移。
 - T04 在 `agent_platform/worker/` 实现消费与执行，T04a 在 `agent_platform/dispatcher/` 实现投递，各进程独立运行。
 
+T02 提供 `agent_platform.storage.create_storage_engine()`、`PostgresRunStore(engine)` 和 `PostgresOutboxStore(engine)`，各进程可复用自己的 SQLAlchemy Engine。每次存储调用自行管理事务，返回时已提交。进程退出时调用 `engine.dispose()`。迁移采用 Alembic（`python -m alembic upgrade head`），并由部署方先行执行。
+
 ## HTTP 契约
 
 `POST /runs` 接受 JSON，例如：
