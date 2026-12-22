@@ -7,9 +7,10 @@
 ## 建议的领域模型与接口
 
 - Task 描述任务输入，Run 代表一次实际执行。MVP 的每次提交创建一个 Run，可以先将输入保存在 Run 记录中。
-- Run 保存 `id`、`input`、`status`、`created_at`、`started_at`、`finished_at`、`result`、`error`。
+- Run 保存 `id`、`input`、`status`、`created_at`、`started_at`、`finished_at`、`result`、`error`、可空的 `retry_of_run_id`。
 - `POST /runs` 接受任务输入，返回 HTTP 202、Run ID 和初始状态 `queued`。
 - `GET /runs/{id}` 返回状态、时间戳和结果或简要错误；未知 ID 返回 404。
+- `POST /runs/{id}/retry` 为失败的 Run 创建关联的新 Run，复制任务输入并原子写入新的 Outbox 事件，原 Run 保留其终态和执行历史。具体请求幂等性及错误响应在 T01 确定。
 - 状态转换为 `queued -> running -> succeeded | failed`。终态不可被普通更新覆盖，领取任务必须保持原子性。
 - 后台执行器通过明确的输入和输出契约调用任务处理逻辑。初期提供确定性成功及失败任务。
 
@@ -24,7 +25,8 @@
 | 消息队列 | Redis（拟采用 Redis Streams） | 已由使用者确认 Redis。MVP 并发量较低，优先选择轻量方案；具体 Stream、消费组、可靠投递与确认语义待评审。 |
 | Run 持久化 | PostgreSQL | 已由使用者确认。未来 Agent 涉及多种 JSON 数据，拟使用 JSONB 保存可变结构的输入和结果，Run ID、状态与时间戳使用明确类型的字段。具体表结构和事务边界待评审。 |
 | 数据库与 Redis 的可靠投递 | Transactional Outbox | 已由使用者确认。提交任务时在一个 PostgreSQL 事务中创建 Run 和待投递事件；独立投递器发送 Redis 消息，失败后重试。Worker 通过原子领取防止重复消息造成重复执行。 |
-| Worker 中断语义 | 调用结果无法确认时标记失败并由用户主动重试 | 已由使用者确认。前端提供重试按钮，由用户决定是否再次执行；重试是创建新 Run 还是恢复原 Run、何时允许自动恢复，仍待评审。 |
+| Worker 中断语义 | 调用结果无法确认时标记失败并由用户主动重试 | 已由使用者确认。前端提供重试按钮，由用户决定是否再次执行；何时允许自动恢复仍待评审。 |
+| 人工重试的 Run 身份 | 创建新 Run 并通过 `retry_of_run_id` 关联原 Run | 已由使用者确认。每次执行保留独立的状态、时间戳及结果，原 Run 保留终态。 |
 
 ## 执行路径
 
