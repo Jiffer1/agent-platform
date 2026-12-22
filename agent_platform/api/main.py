@@ -5,7 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from fastapi.exception_handlers import request_validation_exception_handler
+from agent_platform.api.auth import CurrentUser, csrf, current_user, router
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response, StreamingResponse
 from pydantic import JsonValue
@@ -36,7 +36,8 @@ async def lifespan(app: FastAPI):
         engine.dispose()
 
 
-app = FastAPI(title="Agent Platform", lifespan=lifespan)
+app = FastAPI(title="Agent Platform", lifespan=lifespan, dependencies=[Depends(csrf)])
+app.include_router(router)
 
 
 def get_run_store(request: Request) -> RunStore:
@@ -48,16 +49,16 @@ Store = Annotated[RunStore, Depends(get_run_store)]
 
 @app.exception_handler(RequestValidationError)
 async def handle_validation_error(request: Request, error: RequestValidationError) -> Response:
-    try:
-        return await request_validation_exception_handler(request, error)
-    except ValueError:
-        # Invalid values such as NaN cannot be echoed in a JSON error response.
-        details = [
-            {key: item[key] for key in ("type", "loc", "msg")}
-            for item in error.errors()
-        ]
-        return Response(content=json.dumps({"detail": details}, ensure_ascii=True),
+    # Do not echo password fields or any other untrusted request contents.
+    if request.url.path.startswith("/auth/"):
+        return Response(content='{"detail":"invalid account request"}',
                         media_type="application/json", status_code=422)
+    details = [
+        {key: item[key] for key in ("type", "loc", "msg")}
+        for item in error.errors()
+    ]
+    return Response(content=json.dumps({"detail": details}, ensure_ascii=True),
+                    media_type="application/json", status_code=422)
 
 
 def validate_jsonb(value: JsonValue) -> None:
@@ -83,27 +84,27 @@ def health() -> dict[str, str]:
 
 
 @app.post("/runs", status_code=status.HTTP_202_ACCEPTED)
-def submit_run(input: RunInput, store: Store) -> RunAccepted:
+def submit_run(input: RunInput, store: Store, user: CurrentUser) -> RunAccepted:
     try:
         validate_jsonb(input.payload)
     except ValueError as error:
         raise HTTPException(status_code=422, detail="payload must contain valid JSON values") from error
-    record = store.create(input)
+    record = store.create(input, user_id=user.id)
     return RunAccepted(id=record.id)
 
 
 @app.get("/runs/{run_id}")
-def get_run(run_id: UUID, store: Store) -> RunRecord:
-    record = store.get(run_id)
+def get_run(run_id: UUID, store: Store, user: CurrentUser) -> RunRecord:
+    record = store.get(run_id, user_id=user.id)
     if record is None:
         raise HTTPException(status_code=404, detail="run not found")
     return record
 
 
 @app.get("/runs/{run_id}/events")
-async def get_run_events(run_id: UUID, request: Request, store: Store,
+async def get_run_events(run_id: UUID, request: Request, store: Store, user: CurrentUser,
                          last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None):
-    record = await run_in_threadpool(store.get, run_id)
+    record = await run_in_threadpool(store.get, run_id, user_id=user.id)
     if record is None:
         raise HTTPException(status_code=404, detail="run not found")
     cursor = last_event_id if last_event_id is not None else "0-0"
@@ -116,7 +117,20 @@ async def get_run_events(run_id: UUID, request: Request, store: Store,
     except RedisError:
         await redis.aclose()
         raise HTTPException(status_code=503, detail="event stream unavailable; query run status") from None
-    return StreamingResponse(read_events(redis, settings, store, record, cursor),
+    async def authorized_stream():
+        from contextlib import aclosing
+
+        async with aclosing(read_events(redis, settings, store, record, cursor)) as stream:
+            async for frame in stream:
+                try:
+                    active = await run_in_threadpool(current_user, request)
+                except HTTPException:
+                    return
+                if active.id != user.id:
+                    return
+                yield frame
+
+    return StreamingResponse(authorized_stream(),
                              media_type="text/event-stream", headers={
                                  "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
                              })
@@ -127,9 +141,10 @@ def retry_run(
     run_id: UUID,
     idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
     store: Store,
+    user: CurrentUser,
 ) -> RunAccepted:
     try:
-        record = store.retry(run_id, idempotency_key)
+        record = store.retry(run_id, idempotency_key, user_id=user.id)
     except RunNotFound as error:
         raise HTTPException(status_code=404, detail="run not found") from error
     except RunConflict as error:

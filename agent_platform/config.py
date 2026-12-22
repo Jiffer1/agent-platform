@@ -7,6 +7,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="AGENT_", extra="ignore")
 
     database_url: str = Field(default="postgresql+psycopg://agent:agent@localhost:5432/agent")
+    cookie_secure: bool = False
+    session_seconds: PositiveInt = 86400
     redis_url: str = "redis://localhost:6379/0"
     redis_stream: str = "agent:runs"
     redis_consumer_group: str = "agent-workers"

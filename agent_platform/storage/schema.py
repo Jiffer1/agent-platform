@@ -1,6 +1,6 @@
 """PostgreSQL table definitions used by the shared storage implementation."""
 from sqlalchemy import (
-    CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, MetaData,
+    Boolean, CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, MetaData,
     Table, UniqueConstraint, Uuid, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -8,9 +8,34 @@ from sqlalchemy.types import String
 
 metadata = MetaData()
 
+users = Table(
+    "users", metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("username", String(64), unique=True, nullable=False),
+    Column("password_hash", String, nullable=False),
+    Column("role", String(8), nullable=False),
+    Column("active", Boolean, nullable=False, server_default=text("true")),
+    CheckConstraint("role IN ('user','admin')", name="ck_users_role"),
+)
+
+sessions = Table(
+    "sessions", metadata,
+    Column("digest", String(64), primary_key=True),
+    Column("user_id", Uuid, ForeignKey("users.id"), nullable=False, index=True),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+)
+
+auth_limits = Table(
+    "auth_limits", metadata,
+    Column("bucket", String, primary_key=True),
+    Column("hits", Integer, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+)
+
 runs = Table(
     "runs", metadata,
     Column("id", Uuid, primary_key=True),
+    Column("user_id", Uuid, ForeignKey("users.id"), index=True),
     Column("input", JSONB, nullable=False),
     Column("status", String(16), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
