@@ -216,3 +216,26 @@ AGENT_EVENT_READ_BATCH=100
 ```
 
 端到端断网用例只切断专用测试栈的 Redis TCP 连接，验证模型在 Redis 不可用时完整完成、故障恢复后没有重复模型调用、终态通知可由 PostgreSQL 兜底，并修复遗漏的终态事件 TTL。详细事件结构及恢复规则见 [T07a 共享契约](tasks/contracts.md#t07a-run-实时事件与-sse)。
+
+## T08a 工具并发执行基础
+
+运行独立工具示例和测试，无需模型凭据、PostgreSQL 或 Redis。
+
+```powershell
+.venv\Scripts\python.exe -m agent_platform.tools
+.venv\Scripts\python.exe -m pytest tests/test_tools.py -q
+```
+
+示例运行两次 `add`，按请求顺序返回调用 ID 和计算结果 5、30。应用代码可通过静态注册表加入其他可信工具。
+
+```python
+from agent_platform.tools import ToolCall, ToolExecutor, create_default_registry
+
+executor = ToolExecutor(create_default_registry(), max_concurrency=4, timeout_seconds=10)
+results = executor.execute_batch_sync([
+    ToolCall(id="sum-1", name="add", arguments={"a": 2, "b": 3}),
+    ToolCall(id="sum-2", name="add", arguments={"a": 10, "b": 20}),
+])
+```
+
+异步调用方使用 `await executor.execute_batch(calls)`。并发上限和每次工具调用的超时通过构造参数配置。同步工具超时后等待后台线程结束并返回 `execution_uncertain`，因此同步调用的实际等待时间可能超过配置的截止时间。完整注册、错误及取消契约见 [T08a 共享契约](tasks/contracts.md#t08a-工具执行)。

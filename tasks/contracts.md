@@ -120,3 +120,22 @@ SSE 在读取过程中检查 PostgreSQL 当前状态。收到有效 Run 终态�
 ### 保留与清理
 
 默认每个 Run 最多保留 10000 个事件，按精确长度限制裁剪最早事件。终态保留时间默认 86400 秒，自 PostgreSQL `finished_at` 起计算绝对过期时间。三项配置 `AGENT_EVENT_RETENTION_SECONDS`、`AGENT_EVENT_MAX_LENGTH`、`AGENT_EVENT_READ_BATCH`（默认 100）分别控制终态保留、事件量和读取批量。运行中、重试中及阻塞中的 Run 无终态 TTL。Worker 定期分批扫描已有事件 Stream，根据 PostgreSQL 记录修复 Redis 故障期间遗漏的终态 TTL；反复执行不会延长保留时间。过期只删除 Redis 增量事件，完整结果仍可从 PostgreSQL 查询。
+
+## T08a 工具执行
+
+`agent_platform.tools` 提供服务商无关的 `ToolDefinition(name, description, parameters)`、`ToolCall(id, name, arguments)` 和 `ToolResult(call_id, data, error)`。参数为 JSON 对象，使用 JSON Schema Draft 2020-12 验证。成功结果的 `error` 为 null，`data` 为 JSON 值（允许 null）；失败结果的 `data` 为 null，`error` 包含 `code` 和安全的 `message`。批次内调用 ID 必须唯一，重复 ID 在执行任何工具前拒绝整个批次。
+
+`ToolRegistry.register` 由应用代码显式注册定义和接受关键字参数的执行函数。`is_async=True` 声明原生协程工具，`parallel_safe=True` 声明调用允许与其他独立工具重叠，二者默认 False。`definitions()` 提供可用于模型协议的工具定义。默认注册表只包含 `add`，接受范围在 ±1000000 内的两个整数 `a`、`b`，返回整数和。
+
+`ToolExecutor.execute_batch(calls)` 是异步入口，`execute_batch_sync(calls)` 可供同步 Worker 路径调用。每个 Run 一次执行一个批次，构造时配置 `max_concurrency`（默认 4）和 `timeout_seconds`（默认 10）。并发限制同时适用于协程与线程，超时从获得执行名额后开始计算。调用方应将依赖前序结果的工具放入后续批次。未声明并行安全的调用与前后调用互斥，所有结果按原输入顺序返回。
+
+| 错误代码 | 含义 |
+| --- | --- |
+| `unknown_tool` | 工具未注册 |
+| `invalid_arguments` | 参数未通过 Schema 校验 |
+| `execution_error` | 工具执行或结果验证失败 |
+| `timeout` | 协程工具超过截止时间，已等待协程退出 |
+| `cancelled` | 工具自身取消 |
+| `execution_uncertain` | 同步工具超过截止时间，等待线程实际退出后返回 |
+
+单个调用失败仍返回对应的结构化结果，其他调用继续执行。外部取消批次时取消协程、等待已启动的线程退出，再向调用方传播取消异常。同步工具必须由可信代码实现并保证能够结束，线程无法强制停止，因此同步超时可能延长整个批次的返回时间。任何错误均不会自动重试工具。工具执行模块在 T08a 独立运行，后续由 T08b 和 T08c 接入模型协议及 Agent Runtime。
