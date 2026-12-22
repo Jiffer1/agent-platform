@@ -110,7 +110,7 @@ git worktree list
 | T08a 工具并发执行基础 | `feat/tool-execution` | T07a | 统一工具契约、静态注册、有界并发执行及独立验证。 |
 | T08b 流式 Function Calling | `feat/model-tool-calling` | T08a | 模型接口及 OpenAI-compatible 适配器支持结构化工具调用与结果消息。 |
 | T08c Agent 多轮执行 | `feat/agent-tool-loop` | T08a、T08b | 单 Run 支持限步的模型与工具多轮交互，并发布工具执行事件。 |
-| T08d 会话与上下文管理 | `feat/conversation-context` | T08c | 支持多个独立对话、跨 Run 的历史消息持久化与上下文组装；具体存储及缓存契约待评审。 |
+| T08d 会话与上下文管理 | `feat/conversation-context` | T08c | 支持多个独立对话、跨 Run 的历史消息持久化、Token 滑动窗口及 Run 内动态上下文控制。 |
 | T09 执行记录 | `feat/agent-run-trace` | T08c、T08d 的会话关联契约 | 查询执行步骤、模型使用量及工具结果，保留失败记录。 |
 | T10 Checkpoint | `feat/agent-checkpoint` | T08c、T09 | 持久化可恢复的执行进度；不确定的外部调用继续遵循人工重试策略。 |
 
@@ -193,6 +193,10 @@ T07 使用一个模型调用完成一个 Agent Run，通过现有运行入口实
 已由使用者确认 Context Manager 只将成功完成的历史用户/助手对话轮次及当前用户输入作为滑动窗口候选。尚未获得成功回答的历史用户消息、失败 Run 和部分流式输出继续保存或按现有事件保留策略供查询，但不作为后续独立 Run 的模型上下文。窗口按完整对话轮次裁剪，避免拆散提问及其对应回答。对最后一条未成功回答用户消息的重试继续使用原输入快照。
 
 已由使用者确认在 API 接受新会话任务时组装上下文快照，并与新 Run 一起持久化；Worker 从 Run 读取固定输入执行。建议在单一 PostgreSQL 事务中校验会话活跃 Run 和历史版本、追加用户消息、创建携带上下文快照的 Run 及 Outbox 事件；缓存可以加速历史读取，但快照提交必须校验数据库中的会话版本。完成 Run 并写入完整助手消息也应在同一事务中完成，防止 Run 成功但会话历史缺少回答。缓存更新或失效应发生在提交后；人工重试复用已有快照。
+
+已由使用者确认 Run 内每轮模型调用前再次检查上下文预算。优先移除较早的完整历史对话轮次，保留系统提示词、当前用户输入、当前 Run 已生成的 assistant 工具调用和对应工具结果的完整关联。若必要的当前 Run 上下文仍超出预算，停止发起新的模型请求并以 `context_limit_exceeded` 失败；不因此重新执行已完成工具。原始 Run 输入快照保持不可变，Runtime 对执行期间的上下文使用内存副本进行裁剪。后续摘要与长期记忆可通过 Context Manager 统一选择。
+
+T08d 建议新增 Conversation 与 Message 领域模型、迁移及独立存储接口，并使用现有 Run 持久化链路。首版 HTTP 提案为 `POST /conversations`、`GET /conversations`、`GET /conversations/{id}`、`GET /conversations/{id}/messages` 和 `POST /conversations/{id}/runs`（提交当前用户消息），分别返回有序分页历史及现有 RunAccepted/RunRecord 语义。独立 `POST /runs` 保持原有契约。Redis 历史缓存使用独立 key 和可配置 TTL，以会话版本或等价机制验证有效性，缓存错误退化为 PostgreSQL 查询。Token 计数接口采用可替换实现，应明确目标模型配置、工具定义/消息开销、输出预留及估算误差；当前用户输入连同必要内容已超预算时接受任务前返回明确 4xx，避免持久化无效 Run。鉴权和所有者归属在后续公网访问控制任务完成，T08d 接口只在受控环境验收。
 
 T06/T07 顺序开发。T08a 先行并独立验收后，T08b 基于统一工具契约实现模型协议；T08c 集成多轮执行及工具事件。T08d 明确会话及 Run 关联后推进 T09；T10 在工具执行及记录完成后再评审具体恢复语义。每个阶段的测试及接口验收在开始编码前进一步细化。
 
