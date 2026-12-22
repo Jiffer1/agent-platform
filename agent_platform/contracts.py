@@ -3,7 +3,9 @@ from enum import StrEnum
 from typing import Literal, Protocol
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue, Field, model_validator
+
+from agent_platform.models import ModelRequest
 
 
 class RunStatus(StrEnum):
@@ -33,8 +35,14 @@ def can_transition(current: RunStatus, target: RunStatus) -> bool:
 
 class RunInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    task: Literal["echo", "fail", "retry", "block"]
+    task: Literal["echo", "fail", "retry", "block", "agent"]
     payload: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_agent_payload(self) -> "RunInput":
+        if self.task == "agent":
+            ModelRequest.model_validate(self.payload, extra="forbid")
+        return self
 
 
 class RunError(BaseModel):

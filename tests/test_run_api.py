@@ -64,7 +64,9 @@ def test_submit_and_query(client, engine):
 
 @pytest.mark.parametrize("data", [None, {}, {"task": "unknown"},
                                  {"task": "echo", "payload": []},
-                                 {"task": "echo", "unexpected": True}])
+                                 {"task": "echo", "unexpected": True},
+                                 {"task": "agent"}, {"task": "agent", "payload": {"messages": []}},
+                                 {"task": "agent", "payload": {"messages": [{"role": "user", "content": "hello"}], "api_key": "rejected"}}])
 def test_invalid_input(client, engine, data):
     assert client.post("/runs", json=data).status_code == 422
     with engine.connect() as connection:

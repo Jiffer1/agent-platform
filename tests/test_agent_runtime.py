@@ -1,8 +1,9 @@
 import pytest
 
 from agent_platform.agent import AgentRuntime
-from agent_platform.contracts import ExecutionFailure, ExecutionSuccess
+from agent_platform.contracts import ExecutionFailure, ExecutionSuccess, RunInput
 from agent_platform.models import ModelCompleted, ModelError, ModelMessage, ModelRequest, ModelUsage, TextDelta
+from agent_platform.worker.executor import RunExecutor
 
 
 REQUEST = ModelRequest(messages=[ModelMessage(role="user", content="Hello")])
@@ -65,3 +66,16 @@ def test_invalid_or_interrupted_stream(events, code):
     assert isinstance(outcome, ExecutionFailure)
     assert outcome.kind == "failure" and outcome.error.code == code
     assert provider.closed
+
+
+def test_executor_dispatch_preserves_deterministic_tasks():
+    provider = FakeProvider([ModelCompleted(reason="stop")])
+    executor = RunExecutor(AgentRuntime(provider))
+    assert executor.execute(RunInput(task="echo", payload={"a": 1}), 1) == ExecutionSuccess(result={"a": 1})
+    assert executor.execute(RunInput(task="fail"), 1).error.code == "task_failed"
+    assert executor.execute(RunInput(task="retry"), 1).kind == "safe_retry"
+    assert executor.execute(RunInput(task="block"), 1).kind == "blocked"
+    assert provider.requests == []
+    result = executor.execute(RunInput(task="agent", payload=REQUEST.model_dump()), 1)
+    assert result == ExecutionSuccess(result={"text": "", "finish_reason": "stop", "usage": None})
+    assert provider.requests == [REQUEST]

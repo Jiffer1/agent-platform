@@ -28,6 +28,25 @@ def test_invalid_input(data):
         RunInput.model_validate(data)
 
 
+def test_agent_input():
+    payload = {"messages": [{"role": "system", "content": "Be concise"}, {"role": "user", "content": "Hello"}]}
+    assert RunInput(task="agent", payload=payload).payload == payload
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"messages": []}, {"messages": "hello"},
+    {"messages": [{"role": "tool", "content": "hello"}]},
+    {"messages": [{"role": "user", "content": 1}]},
+    {"messages": [{"role": "user"}]},
+    {"messages": [{"role": "user", "content": "hello", "api_key": "secret"}]},
+    {"messages": [{"role": "user", "content": "hello"}], "model": "other"},
+    {"messages": [{"role": "user", "content": "hello"}], "api_key": "secret"},
+])
+def test_invalid_agent_payload(payload):
+    with pytest.raises(ValidationError):
+        RunInput(task="agent", payload=payload)
+
+
 def test_all_state_transitions():
     allowed = {
         ("queued", "running"),
