@@ -22,16 +22,18 @@
 | 后端技术栈 | Python + FastAPI | 已由使用者确认，便于接入后续 Agent 框架和模型 SDK。依赖管理、数据库驱动和迁移工具在 T01 确定。 |
 | API、Worker 与任务分发 | C：独立 API、Worker 和消息队列 | 已由使用者确认。数据库保存 Run 的持久状态，消息队列负责分发待执行任务。 |
 | 消息队列 | Redis（拟采用 Redis Streams） | 已由使用者确认 Redis。MVP 并发量较低，优先选择轻量方案；具体 Stream、消费组、可靠投递与确认语义待评审。 |
-| Run 持久化 | PostgreSQL | 已由使用者确认。未来 Agent 涉及多种 JSON 数据，拟使用 JSONB 保存可变结构的输入和结果，Run ID、状态与时间戳使用明确类型的字段。具体表结构、事务边界及与 Redis 的可靠投递待评审。 |
+| Run 持久化 | PostgreSQL | 已由使用者确认。未来 Agent 涉及多种 JSON 数据，拟使用 JSONB 保存可变结构的输入和结果，Run ID、状态与时间戳使用明确类型的字段。具体表结构和事务边界待评审。 |
+| 数据库与 Redis 的可靠投递 | Transactional Outbox | 已由使用者确认。提交任务时在一个 PostgreSQL 事务中创建 Run 和待投递事件；独立投递器发送 Redis 消息，失败后重试。Worker 通过原子领取防止重复消息造成重复执行。 |
 | Worker 中断语义 | 调用结果无法确认时标记失败并由用户主动重试 | 已由使用者确认。前端提供重试按钮，由用户决定是否再次执行；重试是创建新 Run 还是恢复原 Run、何时允许自动恢复，仍待评审。 |
 
 ## 执行路径
 
 1. 客户端向 API 提交任务。
-2. API 持久化一条 `queued` Run，通过待确认的可靠投递机制将 Run ID 发送到消息队列，并向客户端返回 ID。
-3. Worker 消费消息，按 Run ID 原子领取任务，将其转换为 `running`。
-4. Worker 执行任务并持久化结果或错误，将 Run 转换为终态。
-5. 客户端查询 Run，得到最新状态与结果。
+2. API 在同一 PostgreSQL 事务中持久化 `queued` Run 和 Outbox 记录，提交成功后返回 ID。
+3. Outbox 投递器发送 Run ID 到 Redis，成功后记录已投递；重复投递由 Worker 原子领取处理。
+4. Worker 消费消息，按 Run ID 原子领取任务，将其转换为 `running`。
+5. Worker 执行任务并持久化结果或错误，将 Run 转换为终态。
+6. 客户端查询 Run，得到最新状态与结果。
 
 ## Worktree 开发顺序
 
@@ -41,7 +43,8 @@
 | T02 Run 持久化 | `feat/run-store` | T01 | 先合并共享状态层 |
 | T03 任务提交与查询 | `feat/run-api` | T02 | 与 T04 并行 |
 | T04 后台领取与执行 | `feat/worker` | T02 | 与 T03 并行 |
-| T05 端到端与故障验证 | `feat/mvp-integration` | T03、T04 | 集成后执行 |
+| T04a Outbox 消息投递器 | `feat/outbox-dispatcher` | T02 | 与 T03、T04 并行 |
+| T05 端到端与故障验证 | `feat/mvp-integration` | T03、T04、T04a | 集成后执行 |
 
 并行开发从同一个已合并的 `main` 提交创建各分支，API 和 Worker 分别维护自己的入口、实现及测试。共享存储契约变更先协商并合并到 `main`，再同步各分支。
 
@@ -50,6 +53,7 @@
 ```powershell
 git worktree add .worktrees/run-api -b feat/run-api main
 git worktree add .worktrees/worker -b feat/worker main
+git worktree add .worktrees/outbox-dispatcher -b feat/outbox-dispatcher main
 git worktree list
 ```
 
@@ -60,7 +64,7 @@ git worktree list
 | 风险 | MVP 应对 |
 | --- | --- |
 | 多 Worker 同时领取同一任务 | 原子领取；并发测试验证只有一个领取成功。 |
-| 数据库写入与队列投递之间发生故障 | 评审可靠投递方案（如事务 Outbox），覆盖消息未投递及重复投递的场景。 |
+| 数据库写入与队列投递之间发生故障 | 采用事务 Outbox，覆盖消息未投递及重复投递的场景。 |
 | Worker 中断导致 Run 卡在 running | 评审确定超时和恢复策略，并覆盖相应故障测试。 |
 | 状态与结果不一致 | 事务内完成终态和结果更新；查询测试验证。 |
 | 用户任务输入或密钥进入日志 | 使用结构化错误摘要，避免记录原始敏感输入及凭据。 |
@@ -71,7 +75,7 @@ git worktree list
 ## 开发检查点
 
 - [ ] T01/T02 合并：环境可启动，契约明确，持久化和状态转换通过验证。
-- [ ] T03/T04 合并：提交、查询、领取和执行各自通过测试。
+- [ ] T03/T04/T04a 合并：提交、查询、投递、领取和执行各自通过测试。
 - [ ] T05 完成：完整链路在干净环境中可运行，成功与失败用例均可验证，README 包含启动及操作命令。
 
 详细任务与验收见 [todo.md](todo.md)。
