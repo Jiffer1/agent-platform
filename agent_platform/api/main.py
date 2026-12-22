@@ -5,7 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from agent_platform.api import conversations, trace, quota
+from agent_platform.api import conversations, trace, quota, readiness
 from agent_platform.storage.quota import QuotaLimit
 from agent_platform.api.auth import CurrentUser, csrf, current_user, router
 from fastapi.exceptions import RequestValidationError
@@ -44,6 +44,7 @@ app.include_router(router)
 app.include_router(conversations.router)
 app.include_router(trace.router)
 app.include_router(quota.router)
+app.include_router(readiness.router)
 
 
 @app.exception_handler(QuotaLimit)
@@ -166,3 +167,4 @@ def retry_run(
     except RunConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return RunAccepted(id=record.id)
+

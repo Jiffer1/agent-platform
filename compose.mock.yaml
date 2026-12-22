@@ -1,0 +1,18 @@
+services:
+  model:
+    build:
+      context: .
+      target: mock
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+  worker:
+    environment:
+      AGENT_MODEL_BASE_URL: http://model:9000/v1
+      AGENT_MODEL_API_KEY: mock-only
+      AGENT_MODEL_MODEL: controlled
+    depends_on:
+      model:
+        condition: service_healthy
