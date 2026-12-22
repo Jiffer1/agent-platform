@@ -74,12 +74,36 @@ def test_invalid_input(client, engine, data):
 
 def test_malformed_json_and_nonfinite_numbers(client, engine):
     for content in ('{"task":', '{"task":"echo","payload":{"value":NaN}}',
-                    '{"task":"echo","payload":{"value":1e999}}'):
+                    '{"task":"echo","payload":{"value":1e999}}',
+                    '{"task":"echo","extra":NaN}',
+                    '{"task":"echo","payload":Infinity}'):
         response = client.post("/runs", content=content, headers={"Content-Type": "application/json"})
         assert response.status_code == 422
     with engine.connect() as connection:
         assert connection.scalar(select(func.count()).select_from(runs)) == 0
         assert connection.scalar(select(func.count()).select_from(outbox)) == 0
+
+
+@pytest.mark.parametrize("content", [
+    r'{"task":"echo","payload":{"value":"\u0000"}}',
+    r'{"task":"echo","payload":{"\u0000":"value"}}',
+    r'{"task":"echo","payload":{"nested":[{"value":"\ud800"}]}}',
+    r'{"task":"echo","extra":"\ud800"}',
+])
+def test_invalid_jsonb_strings(client, engine, content):
+    response = client.post("/runs", content=content, headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+    with engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(runs)) == 0
+        assert connection.scalar(select(func.count()).select_from(outbox)) == 0
+
+
+def test_valid_unicode_and_literal_escape(client):
+    content = r'{"task":"echo","payload":{"value":"\ud83d\ude00","literal":"\\u0000"}}'
+    response = client.post("/runs", content=content, headers={"Content-Type": "application/json"})
+    assert response.status_code == 202
+    record = client.get(f"/runs/{response.json()['id']}").json()
+    assert record["input"]["payload"] == {"value": "\U0001f600", "literal": "\\u0000"}
 
 
 def test_query_and_retry_errors(client, engine):
