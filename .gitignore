@@ -1,0 +1,51 @@
+# Local credentials and settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+credentials.json
+secrets.json
+secrets/
+.aws/
+
+# Local data and execution artifacts
+data/
+artifacts/
+runs/
+logs/
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Node and build outputs
+node_modules/
+dist/
+build/
+coverage/
+
+# OS, editors and local worktrees
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.worktrees/
