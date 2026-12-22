@@ -152,3 +152,30 @@ AGENT_MODEL_INCLUDE_USAGE=true
 ```
 
 模型契约和失败分类见 [T06 模型接口](tasks/t06-model-provider.md)。
+
+## T07 Agent Run
+
+在 Worker 的 `.env` 中设置上一节的模型服务地址、API key 和模型名，再按 MVP 启动步骤运行 API、Outbox 投递器、Worker。如果 Worker 已运行，修改配置后需重启 Worker。
+
+在 PowerShell 中提交一个真实模型任务（会产生模型请求及潜在费用）：
+
+```powershell
+$body = @{ task = 'agent'; payload = @{ messages = @(
+    @{ role = 'system'; content = 'Be concise' },
+    @{ role = 'user'; content = '请用一句话介绍你自己' }
+) } } | ConvertTo-Json -Depth 5
+$run = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/runs -ContentType 'application/json' -Body $body
+Invoke-RestMethod "http://127.0.0.1:8000/runs/$($run.id)" | ConvertTo-Json -Depth 10
+```
+
+重复查询至终态。成功时 `result` 包含 `text`、`finish_reason` 和可空的 `usage`；失败时 `error` 给出分类错误、`result` 为 null。缺少模型配置的 agent Run 会以 `configuration_error` 失败，echo、fail、retry、block 仍可照常运行。明确限流等安全故障沿用自动重试规则，部分输出断流进入 failed 后可通过已有人工重试接口提交关联 Run。
+
+无需真实 API key 的 Runtime 单元测试，以及使用本地可控流式模型服务的完整链路测试：
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_agent_runtime.py -q
+# 设置前述 AGENT_TEST_DATABASE_URL 和 AGENT_TEST_REDIS_URL 后执行
+.venv\Scripts\python.exe -m pytest tests/test_e2e.py -k agent_run_lifecycle -q
+```
+
+Agent 的请求、结果及失败契约见 [共享契约](tasks/contracts.md) 中的 T07 Agent 任务。

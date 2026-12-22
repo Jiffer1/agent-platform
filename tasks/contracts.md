@@ -20,7 +20,7 @@ T02 提供 `agent_platform.storage.create_storage_engine()`、`PostgresRunStore(
 {"task":"echo","payload":{"message":"hello"}}
 ```
 
-允许任务类型 echo、fail、retry、block。payload 为 JSON 对象，可省略，默认空对象。未知字段、任务类型或非法输入统一返回 FastAPI 422。成功返回 202：
+允许任务类型 echo、fail、retry、block、agent。payload 为 JSON 对象，确定性任务可省略，默认空对象。未知字段、任务类型或非法输入统一返回 FastAPI 422。成功返回 202：
 
 ```json
 {"id":"d3c0887b-c1c0-4317-8353-699810d650d5","status":"queued"}
@@ -45,6 +45,24 @@ T02 提供 `agent_platform.storage.create_storage_engine()`、`PostgresRunStore(
 
 未知 UUID 返回 404，非法 UUID 返回 422。失败记录提供 error（code、message），result 为 null。非终态 finished_at 为 null，succeeded 清除 error。错误摘要仅使用预定义安全信息。
 
+### T07 Agent 任务
+
+提交一个模型任务使用同一个接口：
+
+```json
+{"task":"agent","payload":{"messages":[{"role":"system","content":"Be concise"},{"role":"user","content":"Hello"}]}}
+```
+
+`payload.messages` 是非空、有序的消息数组，消息仅允许 `role` 和 `content`，角色为 `system`、`user`、`assistant`，内容为字符串。未知消息字段、额外 payload 字段（包括模型配置与 API key）均返回 422，校验通过后才创建 Run 和 Outbox 事件。模型名、服务地址、凭据及超时由 Worker 的本地 `ModelSettings` 决定。
+
+成功时 `GET /runs/{id}` 的 `result` 结构如下：
+
+```json
+{"text":"Hello world","finish_reason":"stop","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}
+```
+
+`finish_reason` 为 `stop` 或 `length`，后者表示达到输出长度限制。模型未返回用量时 `usage` 为 null。Runtime 使用 T06 模型接口累积文本，仅在流完整正常结束时提交结果，并映射 `ModelError` 到现有 `ExecutionFailure`。部分输出后断流属于失败，result 为 null，保留 `error` 及人工重试能力；只有调用结果明确可安全重试时，使用现有自动重试机制。人工重试复制消息并创建关联的新 Run。
+
 `POST /runs/{id}/retry` 无请求体，必须携带 UUID 格式的 `Idempotency-Key` 请求头（缺失或非法返回 422）。原 Run 必须为 failed，否则返回 409。未知 ID 返回 404。返回 202 及新 Run 的 RunAccepted。相同原 Run 与相同 key 永远返回同一新 Run；并发重复请求通过唯一约束处理。不同 key 可创建独立尝试。普通提交每次创建新 Run。404/409 采用 `{"detail":"run not found"}` / `{"detail":"run is not failed"}`。
 
 ## 状态及事务
@@ -57,7 +75,7 @@ T02 提供 `agent_platform.storage.create_storage_engine()`、`PostgresRunStore(
 - safe_retry 仅用于明确尚未产生外部副作用的暂时性故障，默认最多 3 次执行（含首次）。达到上限转 failed，否则原子转 retrying 并记录下次执行时间（默认 30 秒）。schedule_retries 定期扫描到期记录，原子转 queued 并产生新的 Outbox 事件，每个事件有独立 UUID。
 - blocked 保存原因并清除租约。MVP 由受信任的运维调用 resume 明确确认外部条件恢复，原子转 queued 并生成 Outbox 事件。无需公开恢复 HTTP 接口。重复恢复或其他非法状态转换抛 RunConflict，未知记录抛 RunNotFound。blocked 和 retrying 也可通过 fail_waiting 结束为 failed。
 - Worker 在执行中每隔租约时长的三分之一续约。expire_claims 定期扫描过期 running，原子转 failed，记录 error.code 为 execution_uncertain，由用户人工重试。过期 Worker 的写入被拒绝。无论是否实际发出外部调用，过期 running 均保守处理。
-- echo 返回 payload，fail 返回确定性失败，retry 首次返回 safe_retry、后续成功，block 首次返回 blocked、运维恢复后成功。TaskExecutor 输入为 RunInput 和当前 attempt，输出为成功 JSON 值或带分类的错误。
+- echo 返回 payload，fail 返回确定性失败，retry 首次返回 safe_retry、后续成功，block 首次返回 blocked、运维恢复后成功。agent 由 Agent Runtime 通过 `ModelProvider` 执行一次模型请求。TaskExecutor 输入为 RunInput 和当前 attempt，输出为成功 JSON 值或带分类的错误。
 
 ## Redis Streams
 

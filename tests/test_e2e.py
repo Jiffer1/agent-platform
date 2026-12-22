@@ -1,11 +1,14 @@
 """MVP acceptance tests across independent API, dispatcher and Worker processes."""
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import time
+from threading import Thread
 from uuid import UUID, uuid4
 
 import httpx
@@ -328,3 +331,123 @@ def test_dispatcher_outage_crash_and_duplicate_delivery(stack):
     wait_for(duplicate_acknowledged, "duplicate message acknowledgement")
     assert stack.get_run(run_id) == completed
     assert completed["attempt"] == 1 and completed["result"] == {"delivery": "once"}
+
+
+@pytest.fixture
+def model_service():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, self.headers.get("Authorization"), body))
+            prompt = body["messages"][-1]["content"]
+            attempt = sum(item[2]["messages"][-1]["content"] == prompt for item in requests)
+            if prompt == "auth" or (prompt == "rate limit" and attempt == 1):
+                self.send_response(401 if prompt == "auth" else 429)
+                self.end_headers()
+                self.wfile.write(b"private upstream error")
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def event(value):
+                self.wfile.write(("data: " + json.dumps(value) + "\n\n").encode())
+                self.wfile.flush()
+
+            event({"choices": [{"index": 0, "delta": {"content": "Hello "}, "finish_reason": None}]})
+            if prompt == "interrupted" and attempt == 1:
+                return  # Close the connection after a delta, without [DONE].
+            event({"choices": [{"index": 0, "delta": {"content": "world"}, "finish_reason": "stop"}]})
+            event({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}})
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1", requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_agent_run_lifecycle(stack, model_service):
+    base_url, requests = model_service
+    stack.env.update({
+        "AGENT_MODEL_BASE_URL": base_url,
+        "AGENT_MODEL_API_KEY": "e2e-model-key",
+        "AGENT_MODEL_MODEL": "e2e-model",
+        "AGENT_MODEL_TIMEOUT_SECONDS": "5",
+        "AGENT_MODEL_INCLUDE_USAGE": "true",
+    })
+    stack.start_api()
+    stack.start_dispatcher()
+    stack.start_worker()
+
+    def submit_agent(prompt):
+        return stack.submit("agent", {"messages": [
+            {"role": "system", "content": "Be concise"}, {"role": "user", "content": prompt},
+        ]})
+
+    expected_result = {"text": "Hello world", "finish_reason": "stop", "usage": {
+        "input_tokens": 3, "output_tokens": 2, "total_tokens": 5,
+    }}
+    success_id = submit_agent("success")
+    success = stack.wait_status(success_id, "succeeded")
+    assert success["result"] == expected_result and success["attempt"] == 1
+    assert success["error"] is None
+    assert success["input"]["payload"] == {"messages": [
+        {"role": "system", "content": "Be concise"}, {"role": "user", "content": "success"},
+    ]}
+    assert "e2e-model-key" not in json.dumps(success)
+
+    auth_id = submit_agent("auth")
+    auth = stack.wait_status(auth_id, "failed")
+    assert auth["error"]["code"] == "authentication_failed" and auth["attempt"] == 1
+    assert auth["result"] is None and "private upstream error" not in json.dumps(auth)
+
+    interrupted_id = submit_agent("interrupted")
+    failed = stack.wait_status(interrupted_id, "failed")
+    assert failed["error"]["code"] == "stream_interrupted"
+    assert failed["result"] is None and failed["attempt"] == 1
+
+    rate_id = submit_agent("rate limit")
+    retrying = stack.wait_status(rate_id, "retrying")
+    assert retrying["error"]["code"] == "rate_limited" and retrying["attempt"] == 1
+    retried = stack.wait_status(rate_id, "succeeded")
+    assert retried["attempt"] == 2 and retried["result"] == expected_result
+    assert retried["error"] is None
+    assert stack.get_run(interrupted_id) == failed
+    assert [body["messages"][-1]["content"] for _, _, body in requests].count("interrupted") == 1
+
+    response = stack.client.post(f"/runs/{interrupted_id}/retry", headers={"Idempotency-Key": str(uuid4())})
+    assert response.status_code == 202
+    child_id = response.json()["id"]
+    assert child_id != interrupted_id
+    child = stack.wait_status(child_id, "succeeded")
+    assert child["retry_of_run_id"] == interrupted_id and child["input"] == failed["input"]
+    assert child["attempt"] == 1 and child["result"] == expected_result
+    assert stack.get_run(interrupted_id) == failed
+
+    assert [body["messages"][-1]["content"] for _, _, body in requests] == [
+        "success", "auth", "interrupted", "rate limit", "rate limit", "interrupted",
+    ]
+    for path, authorization, body in requests:
+        assert path == "/v1/chat/completions" and authorization == "Bearer e2e-model-key"
+        assert body["model"] == "e2e-model" and body["stream"] is True
+        assert body["stream_options"] == {"include_usage": True}
+
+    stack.stop_all()
+    stack.start_api()
+    assert stack.get_run(success_id) == success
+    assert stack.get_run(auth_id) == auth
+    assert stack.get_run(interrupted_id) == failed
+    assert stack.get_run(rate_id) == retried
+    assert stack.get_run(child_id) == child

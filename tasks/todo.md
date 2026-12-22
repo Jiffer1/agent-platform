@@ -78,8 +78,10 @@ T06 独立验证模型流式调用，待 T07 将其通过 `TaskExecutor` 接入�
 
 **依赖：** T06 验收完成并合并至 `main`。建议分支 `feat/agent-runtime`，从合并后的最新 `main` 创建独立 worktree。
 
-- [ ] 建立 `agent_platform/agent/` 执行核心，复用 T06 `ModelProvider` 接口消费模型流并累积最终文本、完成原因和可选 Token 用量；映射失败分类、正确关闭流，验证正常完成、长度限制、缺失用量及部分输出后断流。
-- [ ] 为现有 Run 提交契约新增 `agent` 任务及结构化 `payload.messages`，在持久化前校验；在 Worker 实际入口装配 Runtime 与模型适配器，并通过任务分发保留确定性执行器。验证旧任务兼容、模型配置不进入 Run 输入、未知或非法任务返回明确 4xx。
-- [ ] 使用可控流式模型服务完成 API、Outbox、Redis、Worker、PostgreSQL 全链路验证：提交 agent Run，查询成功结果、分类失败与安全重试；验证部分输出中断转 failed、人工重试创建关联的新 Run。提供可选真实模型验证命令并记录是否实际验证，全量回归测试通过，README 和共享契约补充新任务及运行方法。
+- [x] 建立 `agent_platform/agent/` 执行核心，复用 T06 `ModelProvider` 接口消费模型流并累积最终文本、完成原因和可选 Token 用量；映射失败分类、正确关闭流，验证正常完成、长度限制、缺失用量及部分输出后断流。
+- [x] 为现有 Run 提交契约新增 `agent` 任务及结构化 `payload.messages`，在持久化前校验；在 Worker 实际入口装配 Runtime 与模型适配器，并通过任务分发保留确定性执行器。验证旧任务兼容、模型配置不进入 Run 输入、未知或非法任务返回明确 4xx。
+- [x] 使用可控流式模型服务完成 API、Outbox、Redis、Worker、PostgreSQL 全链路验证：提交 agent Run，查询成功结果、分类失败与安全重试；验证部分输出中断转 failed、人工重试创建关联的新 Run。提供可选真实模型验证命令并记录是否实际验证，全量回归测试通过，README 和共享契约补充新任务及运行方法。
+
+验收结果：Python 3.12、PostgreSQL 16、Redis 7.4 环境中完整测试套件 100 项全部通过，无跳过项，`pip check` 通过。模型调用通过本地可控流式 HTTP 服务验证，真实模型调用为可选项，本次未实际执行，验证命令见 README。
 
 T07 完成后再开展 T07a 的运行事件发布、SSE 及断线接续，T08 扩展工具调用与多轮执行。
