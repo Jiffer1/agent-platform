@@ -14,7 +14,7 @@
 - Run 使用六种状态：`queued`、`running`、`retrying`、`blocked`、`succeeded`、`failed`。终态不可被普通更新覆盖，领取任务必须保持原子性。
 - 后台执行器通过明确的输入和输出契约调用任务处理逻辑。初期提供确定性成功及失败任务。
 
-这些是待设计评审的提案，评审后将接口及存储操作写入可供各 worktree 共享的契约。
+T01 已将具体接口、存储操作、Redis Streams 投递和恢复规则写入 [共享契约](contracts.md)，供后续 worktree 使用。
 
 ## 架构决策
 
@@ -22,12 +22,12 @@
 | --- | --- | --- |
 | 后端技术栈 | Python + FastAPI | 已由使用者确认，便于接入后续 Agent 框架和模型 SDK。依赖管理、数据库驱动和迁移工具在 T01 确定。 |
 | API、Worker 与任务分发 | C：独立 API、Worker 和消息队列 | 已由使用者确认。数据库保存 Run 的持久状态，消息队列负责分发待执行任务。 |
-| 消息队列 | Redis（拟采用 Redis Streams） | 已由使用者确认 Redis。MVP 并发量较低，优先选择轻量方案；具体 Stream、消费组、可靠投递与确认语义待评审。 |
+| 消息队列 | Redis Streams | 已由使用者确认 Redis。T01 确定 Stream、消费组、可靠投递与确认语义，见共享契约。 |
 | Run 持久化 | PostgreSQL | 已由使用者确认。未来 Agent 涉及多种 JSON 数据，拟使用 JSONB 保存可变结构的输入和结果，Run ID、状态与时间戳使用明确类型的字段。具体表结构和事务边界待评审。 |
 | 数据库与 Redis 的可靠投递 | Transactional Outbox | 已由使用者确认。提交任务时在一个 PostgreSQL 事务中创建 Run 和待投递事件；独立投递器发送 Redis 消息，失败后重试。Worker 通过原子领取防止重复消息造成重复执行。 |
-| Worker 中断语义 | 调用结果无法确认时标记失败并由用户主动重试 | 已由使用者确认。前端提供重试按钮，由用户决定是否再次执行；何时允许自动恢复仍待评审。 |
+| Worker 中断语义 | 调用结果无法确认时标记失败并由用户主动重试 | 已由使用者确认。T01 确定执行租约及过期失败策略。 |
 | 人工重试的 Run 身份 | 创建新 Run 并通过 `retry_of_run_id` 关联原 Run | 已由使用者确认。每次执行保留独立的状态、时间戳及结果，原 Run 保留终态。 |
-| Run 生命周期 | `queued`、`running`、`retrying`、`blocked`、`succeeded`、`failed` | 已由使用者确认六种状态；具体安全重试条件、重试上限及 blocked 的恢复方式在 T01 评审。 |
+| Run 生命周期 | `queued`、`running`、`retrying`、`blocked`、`succeeded`、`failed` | 已由使用者确认六种状态；T01 确定安全重试条件、重试上限及 blocked 的恢复方式，见共享契约。 |
 
 ## Run 生命周期
 
@@ -40,7 +40,7 @@
 | `succeeded` | 执行成功，结果已保存。 |
 | `failed` | 执行最终失败，或外部调用结果无法确认；允许用户主动创建新的 Run。 |
 
-拟定的合法转换：`queued -> running`；`running -> succeeded | failed | retrying | blocked`；`retrying -> queued | failed`；`blocked -> queued | failed`。`succeeded` 和 `failed` 为终态。自动重试仅用于能够安全重试的故障，重新调度需与相应状态更新可靠地持久化。外部调用结果无法确认时进入 `failed`，由用户选择是否创建新的 Run。恢复 `blocked` Run 的触发方式待评审。
+合法转换：`queued -> running`；`running -> succeeded | failed | retrying | blocked`；`retrying -> queued | failed`；`blocked -> queued | failed`。`succeeded` 和 `failed` 为终态。自动重试仅用于能够安全重试的故障，重新调度需与相应状态更新可靠地持久化。外部调用结果无法确认时进入 `failed`，由用户选择是否创建新的 Run。恢复 `blocked` Run 由运维显式触发，见共享契约。
 
 ## 执行路径
 

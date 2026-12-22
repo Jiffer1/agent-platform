@@ -1,0 +1,69 @@
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from agent_platform.api.main import app
+from agent_platform.config import Settings
+from agent_platform.contracts import RunAccepted, RunInput, RunRecord, RunStatus, can_transition
+
+
+def test_health():
+    response = TestClient(app).get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("task", ["echo", "fail", "retry", "block"])
+def test_input(task):
+    assert RunInput(task=task, payload={"value": [1, True, None]}).task == task
+
+
+@pytest.mark.parametrize("data", [{}, {"task": "unknown"}, {"task": "echo", "payload": []},
+                                  {"task": "echo", "extra": 1}])
+def test_invalid_input(data):
+    with pytest.raises(ValidationError):
+        RunInput.model_validate(data)
+
+
+def test_all_state_transitions():
+    allowed = {
+        ("queued", "running"),
+        ("running", "succeeded"), ("running", "failed"),
+        ("running", "retrying"), ("running", "blocked"),
+        ("retrying", "queued"), ("retrying", "failed"),
+        ("blocked", "queued"), ("blocked", "failed"),
+    }
+    assert len(RunStatus) == 6
+    for current in RunStatus:
+        for target in RunStatus:
+            assert can_transition(current, target) == ((current, target) in allowed)
+
+
+def test_response_serialization():
+    run_id = uuid4()
+    accepted = RunAccepted(id=run_id)
+    assert accepted.model_dump(mode="json") == {"id": str(run_id), "status": "queued"}
+    record = RunRecord(
+        id=run_id, input=RunInput(task="echo"), status=RunStatus.SUCCEEDED,
+        created_at=datetime.now(timezone.utc), result={"value": "hello"},
+    )
+    assert RunRecord.model_validate_json(record.model_dump_json()) == record
+
+
+def test_timestamp_requires_timezone():
+    with pytest.raises(ValidationError):
+        RunRecord(
+            id=uuid4(), input=RunInput(task="echo"), status=RunStatus.QUEUED,
+            created_at=datetime(2026, 1, 1),
+        )
+
+
+def test_config(monkeypatch):
+    monkeypatch.setenv("AGENT_MAX_ATTEMPTS", "4")
+    assert Settings(_env_file=None).max_attempts == 4
+    monkeypatch.setenv("AGENT_MAX_ATTEMPTS", "0")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
