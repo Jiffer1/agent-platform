@@ -19,7 +19,7 @@
 
 | 决策 | 选项 | 建议与取舍 |
 | --- | --- | --- |
-| 后端技术栈 | Python/FastAPI 或 Node.js/TypeScript 或其他 | 推荐 Python/FastAPI，便于未来接入 Agent SDK；技术栈由使用者决定。 |
+| 后端技术栈 | Python + FastAPI | 已由使用者确认，便于接入后续 Agent 框架和模型 SDK。依赖管理、数据库驱动和迁移工具在 T01 确定。 |
 | API、Worker 与任务分发 | C：独立 API、Worker 和消息队列 | 已由使用者确认。数据库保存 Run 的持久状态，消息队列负责分发待执行任务。 |
 | 消息队列 | Redis（拟采用 Redis Streams） | 已由使用者确认 Redis。MVP 并发量较低，优先选择轻量方案；具体 Stream、消费组、可靠投递与确认语义待评审。 |
 | Run 持久化 | PostgreSQL | 已由使用者确认。未来 Agent 涉及多种 JSON 数据，拟使用 JSONB 保存可变结构的输入和结果，Run ID、状态与时间戳使用明确类型的字段。具体表结构、事务边界及与 Redis 的可靠投递待评审。 |
