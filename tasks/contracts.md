@@ -171,3 +171,7 @@ Worker 为每个 agent Run 注入静态工具定义。每轮完整收到工具�
 同一会话只允许一个活跃任务（冲突 409）。提交锁定会话，在同一事务内保存用户消息、快照、Run 与 Outbox。完成事务原子追加助手回答。RunRecord 包含 conversation_id 和 message_no。仅允许重试最后未成功回答的问题，复用原快照和用户消息。相同幂等键优先返回已有重试。历史接口读取数据库，按用户、会话与消息版本预热 Redis 成功轮次缓存，版本变更立即失效，TTL 默认 900 秒，缓存故障回源。
 
 API 固定初始快照，Runtime 在各轮动态移除最早的完整问答对，保留系统提示、当前输入及工具链。输入按序列化 UTF-8 字节数（含工具定义）加每条消息及工具 16、固定 32 估算，预留输出 2048，总窗口默认 32768。估算可能偏离实际分词，按模型调整 API 与 Worker 一致的 AGENT_CONTEXT_*。必要内容超限返回 422，执行中超限以 context_limit_exceeded 失败。
+
+## T09 执行记录
+
+GET /runs/{id}/steps 返回本人 Run 的步骤数组，按 seq 升序，offset 默认 0，limit 默认 50、上限 100。每条含稳定 id、attempt、round、kind、name、provider、request_no 或 call_id、started_at、finished_at、status、request、result、usage、error。并行工具以登记顺序编号，使用轮次和调用 ID 关联结果。模型 request 是当轮裁剪后的完整 ModelRequest 快照，含系统消息、工具定义及前序结果，可直接反序列化，不需要读取已变更的会话。未包含连接凭据。模型 result 含 text 和完成事件，失败时可能只有部分文本；工具 result 为 ToolResult。running 表示已登记但尚无权威结果，不能直接重放。结果持久化最多尝试三次，按 Step ID 和有效租约校验幂等性。

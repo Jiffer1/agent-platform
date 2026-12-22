@@ -29,7 +29,7 @@ class RunExecutor:
         self.runtime = runtime
         self.deterministic = DeterministicExecutor()
 
-    def execute(self, input: RunInput, attempt: int, *, publish: EventSink | None = None) -> ExecutionSuccess | ExecutionFailure:
+    def execute(self, input: RunInput, attempt: int, *, journal=None, publish: EventSink | None = None) -> ExecutionSuccess | ExecutionFailure:
         if input.task == "agent":
-            return self.runtime.run(ModelRequest.model_validate(input.payload, extra="forbid"), publish=publish)
+            return self.runtime.run(ModelRequest.model_validate(input.payload, extra="forbid"), publish=publish, journal=journal)
         return self.deterministic.execute(input, attempt)

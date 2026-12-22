@@ -5,7 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from agent_platform.api import conversations
+from agent_platform.api import conversations, trace
 from agent_platform.api.auth import CurrentUser, csrf, current_user, router
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response, StreamingResponse
@@ -41,6 +41,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Agent Platform", lifespan=lifespan, dependencies=[Depends(csrf)])
 app.include_router(router)
 app.include_router(conversations.router)
+app.include_router(trace.router)
 
 
 @app.exception_handler(RunConflict)

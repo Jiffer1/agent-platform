@@ -291,3 +291,5 @@ $run = Invoke-RestMethod "$base/conversations/$($chat.id)/runs" -Method Post -Co
 Invoke-RestMethod "$base/runs/$($run.id)"
 Invoke-RestMethod "$base/conversations/$($chat.id)/messages"
 ```
+
+使用 `Invoke-RestMethod "$base/runs/$($run.id)/steps?offset=0&limit=50"` 查询模型各轮、重试及工具记录。详见 [Trace 字段](tasks/contracts.md#t09-执行记录)。

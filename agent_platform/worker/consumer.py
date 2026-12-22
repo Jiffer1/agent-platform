@@ -14,6 +14,7 @@ from agent_platform.contracts import (
 )
 from agent_platform.events import RunEventPublisher, safely_notify
 from agent_platform.worker.executor import RunExecutor
+from agent_platform.storage.trace import Journal
 
 logger = logging.getLogger(__name__)
 
@@ -93,9 +94,10 @@ class Worker:
             if self.events is not None:
                 safely_notify(self.events.status, claim.run)
             try:
-                if self.events is not None and isinstance(self.executor, RunExecutor):
+                if isinstance(self.executor, RunExecutor):
                     outcome = self.executor.execute(claim.run.input, claim.run.attempt,
-                                                    publish=self.events.scope(claim, self.store))
+                                                    journal=Journal(self.store.engine, claim) if claim.run.input.task == 'agent' else None,
+                                                    publish=self.events.scope(claim, self.store) if self.events else None)
                 else:
                     outcome = self.executor.execute(claim.run.input, claim.run.attempt)
             except Exception:

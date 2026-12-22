@@ -443,6 +443,8 @@ def test_agent_run_lifecycle(stack, model_service):
     interrupted_id = submit_agent("interrupted")
     failed = stack.wait_status(interrupted_id, "failed")
     assert failed["error"]["code"] == "stream_interrupted"
+    partial, = stack.client.get(f"/runs/{interrupted_id}/steps").json()
+    assert partial["status"] == "failed" and partial["result"]["text"] == "Hello "
     assert failed["result"] is None and failed["attempt"] == 1
 
     rate_id = submit_agent("rate limit")

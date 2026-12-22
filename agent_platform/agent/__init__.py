@@ -59,8 +59,9 @@ class AgentRuntime:
                         raise ModelError("failure", "invalid_response", "Unknown model event")
         except ModelError as error:
             if (parts or completed is not None) and error.kind != "failure":
-                raise ModelError("failure", "stream_interrupted", "Model stream failed after output") from None
-            raise
+                error = ModelError("failure", "stream_interrupted", "Model stream failed after output")
+            error.partial_text = "".join(parts)
+            raise error from None
         if completed is None:
             raise ModelError("failure", "stream_interrupted", "Model stream ended before completion")
         text = "".join(parts)
@@ -72,12 +73,24 @@ class AgentRuntime:
             raise ModelError("failure", "invalid_response", "Model text cannot be stored as JSON") from None
         return text, completed
 
-    def _model_round(self, request, number, emit, deadline):
+    def _model_round(self, request, number, emit, deadline, journal):
         retries = 0
         while True:
+            _check_time(deadline)
+            if journal:
+                settings = getattr(self.provider, "settings", None)
+                step = journal.start(number, request, getattr(settings, "model", "unknown"),
+                                     type(self.provider).__name__)
             try:
-                return self._stream(request, emit, deadline)
+                answer, completion = self._stream(request, emit, deadline)
+                if journal:
+                    journal.finish(step, {"text": answer, **completion.model_dump(mode="json")})
+                return answer, completion
             except ModelError as error:
+                if journal:
+                    partial = getattr(error, "partial_text", "")
+                    journal.finish(step, {"text": partial} if partial else None,
+                                   {"kind": error.kind, "code": error.code, "message": str(error)})
                 if number == 1 or error.kind == "failure":
                     raise
                 # Once tools ran, a Run-level retry or resume would repeat them.
@@ -88,13 +101,13 @@ class AgentRuntime:
                 emit("model.retrying", retry=retries, code=error.code, delay_seconds=delay)
                 sleep(max(0, min(delay, deadline - monotonic())))
 
-    def run(self, request: ModelRequest, *, publish: EventSink | None = None) -> ExecutionSuccess | ExecutionFailure:
+    def run(self, request: ModelRequest, *, journal=None, publish: EventSink | None = None) -> ExecutionSuccess | ExecutionFailure:
         try:
-            return self._loop(request, publish)
+            return self._loop(request, publish, journal)
         except ModelError as error:
             return ExecutionFailure(kind=error.kind, error=RunError(code=error.code, message=str(error)))
 
-    def _loop(self, request, publish):
+    def _loop(self, request, publish, journal):
         deadline = monotonic() + self.limits.timeout_seconds
         definitions = self.tools.registry.definitions() if self.tools else []
         history = list(request.messages)
@@ -107,7 +120,7 @@ class AgentRuntime:
                     safely_notify(publish, kind, {"round": number, **data})
 
             current = self.context.select(ModelRequest(messages=history, tools=definitions))
-            text, completed = self._model_round(current, number, emit, deadline)
+            text, completed = self._model_round(current, number, emit, deadline, journal)
             tokens = completed.usage.model_dump() if completed.usage else None
             emit("model.completed", finish_reason=completed.reason, usage=tokens)
             if tokens is None:
@@ -128,7 +141,7 @@ class AgentRuntime:
             for call in calls:
                 emit("tool.requested", call_id=call.id, name=call.name)
             _check_time(deadline)
-            results = self.tools.execute_batch_sync(calls, deadline=deadline)
+            results = self.tools.execute_batch_sync(calls, deadline=deadline, journal=journal, number=number)
             for call, result in zip(calls, results, strict=True):
                 if result.error:
                     emit("tool.failed", call_id=call.id, name=call.name, code=result.error.code)
