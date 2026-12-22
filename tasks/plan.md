@@ -111,6 +111,16 @@ git worktree list
 | T09 执行记录 | `feat/agent-run-trace` | T07，工具记录需 T08 | 查询执行步骤、模型使用量及工具结果，保留失败记录。 |
 | T10 Checkpoint | `feat/agent-checkpoint` | T08、T09 | 持久化可恢复的执行进度；不确定的外部调用继续遵循人工重试策略。 |
 
+### T07 Agent Runtime 执行契约
+
+T06 的 `ModelProvider.stream(ModelRequest)` 返回同步流，逐步产生 `TextDelta`，正常结束产生 `ModelCompleted`，失败抛出 `ModelError`。T07 复用此接口和现有同步 `TaskExecutor`，在 `agent_platform/agent/` 中实现服务商无关执行核心，在 Worker 入口完成依赖组装与任务分发。
+
+首版建议使用现有 `POST /runs` 接口，新增 `task: agent` 类型，其 payload 包含非空、有序的 `messages`（复用 T06 的角色和内容约束）。API 在写入 Run 前验证 agent payload，原有 echo、fail、retry、block 任务及已保存记录保持兼容。模型由 Worker 的 `ModelSettings` 配置决定，Run 输入不保存模型 API key。
+
+执行时按顺序消费流式文本增量，收到唯一正常完成事件后形成最终 JSON 结果（`text`、`finish_reason`、可空 `usage`）。`length` 完成原因如实保留，表示模型输出达到长度限制。将 `ModelError` 分类映射到既有 `ExecutionFailure`，部分输出后断流不得返回成功，也不得自动重试结果不确定的调用。Worker 继续负责租约、状态转换、重试和结果的原子持久化；模型流消费确保在结束或异常时关闭。
+
+T07 使用一个模型调用完成一个 Agent Run，通过现有运行入口实现从任务提交到结果查询的纵向链路。T07a 在此基础上接入运行事件的 Redis Streams 和 SSE，T08 扩展多轮工具调用。可独立测试的 Runtime 应通过注入 `ModelProvider` 使用模拟流，便于复用现有测试环境。
+
 ### Run 实时事件保留
 
 已由使用者确认 Run 终态后限时保留 Redis 事件流，再自动清理。建议默认 24 小时，可通过配置调整；仅在 `succeeded` 或 `failed` 等终态持久化后开始计时，运行中、重试中及阻塞中的 Run 继续保留事件。完整 Run 结果及后续重要执行记录存于 PostgreSQL。事件过期后的 SSE 响应、客户端降级查询和运行期间的内存上限在 T07a 契约评审确定。
