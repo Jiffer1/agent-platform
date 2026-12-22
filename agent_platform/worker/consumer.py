@@ -1,6 +1,7 @@
 """Redis Streams consumer and PostgreSQL-backed execution lifecycle."""
 import logging
 from threading import Event, Thread
+from time import monotonic
 from uuid import UUID
 
 from redis import Redis
@@ -11,18 +12,22 @@ from agent_platform.config import Settings
 from agent_platform.contracts import (
     ExecutionFailure, RunClaim, RunError, RunStore, TaskExecutor,
 )
+from agent_platform.events import RunEventPublisher, safely_notify
+from agent_platform.worker.executor import RunExecutor
 
 logger = logging.getLogger(__name__)
 
 
 class Worker:
     def __init__(self, store: RunStore, redis: Redis, executor: TaskExecutor,
-                 settings: Settings, consumer_name: str):
+                 settings: Settings, consumer_name: str, events: RunEventPublisher | None = None):
         self.store = store
         self.redis = redis
         self.executor = executor
         self.settings = settings
         self.consumer_name = consumer_name
+        self.events = events
+        self._next_retention_scan = 0.0
         self._reclaim_cursor = "0-0"
 
     def ensure_group(self) -> None:
@@ -39,6 +44,9 @@ class Worker:
         """Recover expired database claims independently of Redis messages."""
         self.store.expire_claims(limit)
         self.store.schedule_retries(limit)
+        if self.events is not None and monotonic() >= self._next_retention_scan:
+            self.events.reconcile_retention(self.store)
+            self._next_retention_scan = monotonic() + 5
 
     def poll_once(self, block_ms: int = 1000) -> None:
         self.sweep()
@@ -81,8 +89,15 @@ class Worker:
         heartbeat = Thread(target=self._heartbeat, args=(claim, finished), daemon=True)
         heartbeat.start()
         try:
+            # Start lease renewal before any best-effort network operation.
+            if self.events is not None:
+                safely_notify(self.events.status, claim.run)
             try:
-                outcome = self.executor.execute(claim.run.input, claim.run.attempt)
+                if self.events is not None and isinstance(self.executor, RunExecutor):
+                    outcome = self.executor.execute(claim.run.input, claim.run.attempt,
+                                                    publish=self.events.scope(claim, self.store))
+                else:
+                    outcome = self.executor.execute(claim.run.input, claim.run.attempt)
             except Exception:
                 # An unclassified executor failure may have caused external side effects.
                 outcome = ExecutionFailure(

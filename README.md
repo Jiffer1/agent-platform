@@ -179,3 +179,40 @@ Invoke-RestMethod "http://127.0.0.1:8000/runs/$($run.id)" | ConvertTo-Json -Dept
 ```
 
 Agent 的请求、结果及失败契约见 [共享契约](tasks/contracts.md) 中的 T07 Agent 任务。
+
+## T07a 实时 Run 事件与 SSE
+
+启动 API、Outbox 投递器和 Worker 后，在提交 agent Run 后立即打开 SSE 观察其文本增量、模型结束与 Run 状态。PowerShell 中使用 `curl.exe` 关闭输出缓冲：
+
+```powershell
+curl.exe -N "http://127.0.0.1:8000/runs/$($run.id)/events"
+```
+
+多个终端可独立读取同一个 Run。每条普通 SSE 事件包含 `id`、`event` 和 JSON `data`，记录最近接收的 `id` 后可重新连接（示例 ID 替换为实际收到的值）：
+
+```powershell
+$lastId = '1760000000000-0'
+curl.exe -N -H "Last-Event-ID: $lastId" "http://127.0.0.1:8000/runs/$($run.id)/events"
+```
+
+收到 `run.completed` 或 `run.failed` 后查询 Run 的完整结果。收到 `stream.reset` 表示回放可能不完整，应重新查询；收到 `stream.unavailable` 或 HTTP 503 后可先轮询查询接口，Redis 恢复后再重连。
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/runs/$($run.id)" | ConvertTo-Json -Depth 10
+```
+
+实时事件可能在 Redis 故障、裁剪或过期时缺失。已领取 Agent Run 继续执行，PostgreSQL 保存完整最终结果；未投递任务通过原有 Outbox 等待 Redis 恢复。可通过 `.env` 配置事件保留和读取批量（修改后重启对应进程）：
+
+```dotenv
+AGENT_EVENT_RETENTION_SECONDS=86400
+AGENT_EVENT_MAX_LENGTH=10000
+AGENT_EVENT_READ_BATCH=100
+```
+
+设置 PostgreSQL 和 Redis 测试连接后，可运行 T07a 的事件及断网验收：
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_run_events.py tests/test_e2e.py -k 'event or sse or redis_outage' -q
+```
+
+端到端断网用例只切断专用测试栈的 Redis TCP 连接，验证模型在 Redis 不可用时完整完成、故障恢复后没有重复模型调用、终态通知可由 PostgreSQL 兜底，并修复遗漏的终态事件 TTL。详细事件结构及恢复规则见 [T07a 共享契约](tasks/contracts.md#t07a-run-实时事件与-sse)。

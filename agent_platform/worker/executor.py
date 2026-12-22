@@ -1,6 +1,7 @@
 """Task dispatch and deterministic tasks for exercising the Run lifecycle."""
 from agent_platform.agent import AgentRuntime
 from agent_platform.contracts import ExecutionFailure, ExecutionSuccess, RunError, RunInput
+from agent_platform.events import EventSink
 from agent_platform.models import ModelRequest
 
 
@@ -28,7 +29,7 @@ class RunExecutor:
         self.runtime = runtime
         self.deterministic = DeterministicExecutor()
 
-    def execute(self, input: RunInput, attempt: int) -> ExecutionSuccess | ExecutionFailure:
+    def execute(self, input: RunInput, attempt: int, *, publish: EventSink | None = None) -> ExecutionSuccess | ExecutionFailure:
         if input.task == "agent":
-            return self.runtime.run(ModelRequest.model_validate(input.payload, extra="forbid"))
+            return self.runtime.run(ModelRequest.model_validate(input.payload, extra="forbid"), publish=publish)
         return self.deterministic.execute(input, attempt)

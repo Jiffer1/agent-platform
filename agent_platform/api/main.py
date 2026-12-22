@@ -7,8 +7,14 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import JsonValue
+from redis.exceptions import RedisError
+from starlette.concurrency import run_in_threadpool
+
+from agent_platform.api.run_events import read_events, reader_client, valid_cursor
+from agent_platform.config import Settings
+from agent_platform.events import RunEventPublisher, event_client
 
 from agent_platform.contracts import (
     RunAccepted, RunConflict, RunInput, RunNotFound, RunRecord, RunStore,
@@ -19,10 +25,14 @@ from agent_platform.storage import PostgresRunStore, create_storage_engine
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     engine = create_storage_engine()
-    app.state.run_store = PostgresRunStore(engine)
+    settings = Settings()
+    redis = event_client(settings)
+    app.state.event_settings = settings
+    app.state.run_store = PostgresRunStore(engine, RunEventPublisher(redis, settings).status)
     try:
         yield
     finally:
+        redis.close()
         engine.dispose()
 
 
@@ -88,6 +98,28 @@ def get_run(run_id: UUID, store: Store) -> RunRecord:
     if record is None:
         raise HTTPException(status_code=404, detail="run not found")
     return record
+
+
+@app.get("/runs/{run_id}/events")
+async def get_run_events(run_id: UUID, request: Request, store: Store,
+                         last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None):
+    record = await run_in_threadpool(store.get, run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    cursor = last_event_id if last_event_id is not None else "0-0"
+    if not valid_cursor(cursor):
+        raise HTTPException(status_code=422, detail="invalid event cursor")
+    settings = request.app.state.event_settings
+    redis = reader_client(settings)
+    try:
+        await redis.ping()
+    except RedisError:
+        await redis.aclose()
+        raise HTTPException(status_code=503, detail="event stream unavailable; query run status") from None
+    return StreamingResponse(read_events(redis, settings, store, record, cursor),
+                             media_type="text/event-stream", headers={
+                                 "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                             })
 
 
 @app.post("/runs/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED)

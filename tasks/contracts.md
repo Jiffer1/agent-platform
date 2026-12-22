@@ -84,3 +84,39 @@ T02 提供 `agent_platform.storage.create_storage_engine()`、`PostgresRunStore(
 投递器通过 claim_pending 原子获取未投递或租约过期的 Outbox 事件，使用 XADD 发布。仅收到成功响应后调用 mark_published 持久化发布时间；失败调用 release 或等待租约到期。两个操作都校验未过期的投递令牌，返回 False 代表失效。发布成功而数据库更新失败可重复投递，RunStore.claim 保证重复消息不重复领取 running 或终态记录。
 
 Worker 在数据库领取成功并持久化处理结果后 XACK。若 claim 返回 None（Run 已被领取、终止或不存在），可确认重复或无效消息。数据库暂时不可用时保留 pending。租约超时恢复通过数据库独立扫描实现，避免依赖消息是否仍在 pending。MVP 不主动裁剪未确认消息。
+
+## T07a Run 实时事件与 SSE
+
+每个 Run 使用独立 Redis Stream `agent:run:{run_id}:events`。Run 状态、执行次数、最终结果及错误以 PostgreSQL 为准。事件流采用尽力投递，允许增量缺失。Worker 已领取的任务在事件 Redis 不可用时仍续约、消费模型流并持久化完整结果；任务确认丢失导致的消息重投由原子领取防重。Redis 在任务投递阶段不可用时，Outbox 保留待投递事件。
+
+### 事件格式与状态提交边界
+
+普通事件使用统一 JSON 对象，例如：
+
+```json
+{"type":"model.text_delta","run_id":"d3c0887b-c1c0-4317-8353-699810d650d5","attempt":1,"timestamp":"2026-12-22T10:00:01Z","data":{"text":"Hello "}}
+```
+
+| type | data |
+| --- | --- |
+| `run.status_changed` | `status`（queued、running、retrying 或 blocked） |
+| `model.text_delta` | `text` |
+| `model.completed` | `finish_reason`、可空 `usage` |
+| `run.completed` | `status: succeeded` |
+| `run.failed` | `status: failed` |
+
+状态事件在相应 PostgreSQL 事务提交后发布。Worker 在启动租约续约后发布 running，按当前 claim 注入 Runtime 增量事件发布接口；模型结束后发送 `model.completed`，随后继续持久化 Run，持久化终态后才发送 Run 终态事件。Redis 发布使用独立连接和短超时，无隐式重试，故障期间短暂跳过后续事件并记录安全摘要。发布前检查执行令牌及租约，Redis 原子比较最近保留事件的 attempt 和状态阶段以拒绝过时发布。客户端通过 attempt 跟踪当前执行，忽略旧尝试输出并在终态时通过 GET Run 校正。
+
+### SSE 读取与降级
+
+`GET /runs/{run_id}/events` 返回 `text/event-stream`。未知 Run 返回 404；首次连接从 `0-0` 开始，重连使用 `Last-Event-ID` 请求头传递最近收到的 Redis Stream ID。非法格式或超出 Redis ID 数值范围的游标返回 422。独立观察者各自使用有限阻塞的 XREAD（不使用消费组），空闲时发送 `: heartbeat` 注释。客户端断线只结束该读取连接。
+
+SSE 普通事件的 `id` 为 Redis Stream ID，`event` 为事件类型，`data` 为上述 JSON 对象。已被裁剪、过期、超出当前历史或其他无法续读的游标会收到无 ID 的 `stream.reset` 控制事件，`data.reason` 为 `history_unavailable`，随后从可用历史开始读取。客户端应重新查询 Run 并把当前输出视为可能不完整。无效存储事件也发送 `stream.reset`，reason 为 `invalid_event`。
+
+服务建立 SSE 前发现 Redis 不可用时返回 503；连接期间发生 Redis 错误则尝试发送无 ID 的 `stream.unavailable`（`data.reason` 为 `redis_unavailable`）后关闭连接。客户端继续轮询 `GET /runs/{run_id}`，Redis 恢复后使用最近接收的有效事件 ID 重新连接。所有控制事件包含 `type`、`run_id` 和 `data`，控制事件不会推进 Last-Event-ID。
+
+SSE 在读取过程中检查 PostgreSQL 当前状态。收到有效 Run 终态事件后结束连接；若终态事件缺失、被裁剪或已过期，读取端通知与 PostgreSQL 一致的 `run.completed` 或 `run.failed`（无 Redis ID）并结束连接。客户端应查询 GET Run 获得完整最终结果并主动关闭 SSE。`model.completed` 只说明模型流正常结束，客户端应继续等待 Run 终态确认。
+
+### 保留与清理
+
+默认每个 Run 最多保留 10000 个事件，按精确长度限制裁剪最早事件。终态保留时间默认 86400 秒，自 PostgreSQL `finished_at` 起计算绝对过期时间。三项配置 `AGENT_EVENT_RETENTION_SECONDS`、`AGENT_EVENT_MAX_LENGTH`、`AGENT_EVENT_READ_BATCH`（默认 100）分别控制终态保留、事件量和读取批量。运行中、重试中及阻塞中的 Run 无终态 TTL。Worker 定期分批扫描已有事件 Stream，根据 PostgreSQL 记录修复 Redis 故障期间遗漏的终态 TTL；反复执行不会延长保留时间。过期只删除 Redis 增量事件，完整结果仍可从 PostgreSQL 查询。

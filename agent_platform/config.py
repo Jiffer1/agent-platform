@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     lease_seconds: PositiveInt = 60
     retry_delay_seconds: PositiveInt = 30
     max_attempts: PositiveInt = 3
+    event_retention_seconds: PositiveInt = 86400
+    event_max_length: PositiveInt = 10000
+    event_read_batch: PositiveInt = 100
 
 
 class ModelSettings(BaseSettings):

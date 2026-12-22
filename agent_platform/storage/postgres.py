@@ -1,5 +1,6 @@
 """Transactional Run and Outbox operations backed by PostgreSQL."""
 from datetime import datetime, timedelta
+from collections.abc import Callable
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, insert, or_, select, update
@@ -10,6 +11,7 @@ from agent_platform.contracts import (
     RunConflict, RunError, RunInput, RunNotFound, RunRecord, RunStatus,
 )
 from agent_platform.storage.schema import outbox, runs
+from agent_platform.events import safely_notify
 
 
 def _now(connection: Connection) -> datetime:
@@ -61,12 +63,19 @@ def _positive(value: int, name: str) -> None:
 
 
 class PostgresRunStore:
-    def __init__(self, engine: Engine):
+    def __init__(self, engine: Engine, on_status: Callable[[RunRecord], None] | None = None):
         self.engine = engine
+        self.on_status = on_status
+
+    def _notify(self, record: RunRecord) -> None:
+        if self.on_status is not None:
+            safely_notify(self.on_status, record)
 
     def create(self, input: RunInput) -> RunRecord:
         with self.engine.begin() as connection:
-            return _create_run(connection, input)
+            record = _create_run(connection, input)
+        self._notify(record)
+        return record
 
     def get(self, run_id: UUID) -> RunRecord | None:
         with self.engine.connect() as connection:
@@ -86,8 +95,10 @@ class PostgresRunStore:
             ).mappings().one_or_none()
             if existing is not None:
                 return _record(existing)
-            return _create_run(connection, RunInput.model_validate(original["input"]),
-                               retry_of_run_id=run_id, request_id=request_id)
+            record = _create_run(connection, RunInput.model_validate(original["input"]),
+                                 retry_of_run_id=run_id, request_id=request_id)
+        self._notify(record)
+        return record
 
     def claim(self, run_id: UUID, lease_seconds: int) -> RunClaim | None:
         _positive(lease_seconds, "lease_seconds")
@@ -106,6 +117,13 @@ class PostgresRunStore:
                 ).returning(runs)
             ).mappings().one()
             return RunClaim(run=_record(claimed), token=token, expires_at=expires_at)
+
+    def is_claim_active(self, run_id: UUID, token: UUID) -> bool:
+        with self.engine.connect() as connection:
+            return connection.execute(select(runs.c.id).where(
+                runs.c.id == run_id, runs.c.status == RunStatus.RUNNING,
+                runs.c.claim_token == token, runs.c.claim_expires_at > func.clock_timestamp(),
+            )).scalar_one_or_none() is not None
 
     def renew(self, run_id: UUID, token: UUID, lease_seconds: int) -> bool:
         _positive(lease_seconds, "lease_seconds")
@@ -142,8 +160,10 @@ class PostgresRunStore:
                                   next_attempt_at=now + timedelta(seconds=retry_delay_seconds))
                 elif outcome.kind == "blocked":
                     values.update(status=RunStatus.BLOCKED, finished_at=None)
-            connection.execute(update(runs).where(runs.c.id == run_id).values(**values))
-            return True
+            record = _record(connection.execute(update(runs).where(runs.c.id == run_id).values(
+                **values).returning(runs)).mappings().one())
+        self._notify(record)
+        return True
 
     def expire_claims(self, limit: int) -> int:
         _positive(limit, "limit")
@@ -155,11 +175,13 @@ class PostgresRunStore:
                 ).order_by(runs.c.claim_expires_at, runs.c.id).limit(limit).with_for_update(skip_locked=True)
             ).scalars().all()
             error = RunError(code="execution_uncertain", message="Execution lease expired")
-            connection.execute(update(runs).where(runs.c.id.in_(expired)).values(
+            records = connection.execute(update(runs).where(runs.c.id.in_(expired)).values(
                 status=RunStatus.FAILED, finished_at=_now(connection),
                 claim_token=None, claim_expires_at=None, error=error.model_dump(mode="json"),
-            ))
-            return len(expired)
+            ).returning(runs)).mappings().all()
+        for row in records:
+            self._notify(_record(row))
+        return len(expired)
 
     def schedule_retries(self, limit: int) -> int:
         _positive(limit, "limit")
@@ -171,16 +193,19 @@ class PostgresRunStore:
                 ).order_by(runs.c.next_attempt_at, runs.c.id).limit(limit).with_for_update(skip_locked=True)
             ).scalars().all()
             now = _now(connection)
-            for run_id in due:
-                self._requeue(connection, run_id, now)
-            return len(due)
+            records = [self._requeue(connection, run_id, now) for run_id in due]
+        for record in records:
+            self._notify(record)
+        return len(due)
 
     def resume(self, run_id: UUID) -> RunRecord:
         with self.engine.begin() as connection:
             row = _require_run(connection, run_id)
             if row["status"] != RunStatus.BLOCKED:
                 raise RunConflict("run is not blocked")
-            return self._requeue(connection, run_id, _now(connection))
+            record = self._requeue(connection, run_id, _now(connection))
+        self._notify(record)
+        return record
 
     @staticmethod
     def _requeue(connection: Connection, run_id: UUID, now: datetime) -> RunRecord:
@@ -199,7 +224,9 @@ class PostgresRunStore:
                 status=RunStatus.FAILED, finished_at=_now(connection),
                 next_attempt_at=None, error=error.model_dump(mode="json"),
             ).returning(runs)).mappings().one()
-            return _record(failed)
+            record = _record(failed)
+        self._notify(record)
+        return record
 
 
 class PostgresOutboxStore:

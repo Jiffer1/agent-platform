@@ -7,6 +7,7 @@ from redis import Redis
 
 from agent_platform.agent import AgentRuntime
 from agent_platform.config import ModelSettings, Settings
+from agent_platform.events import RunEventPublisher, event_client
 from agent_platform.models.openai import OpenAICompatibleProvider
 from agent_platform.storage import PostgresRunStore, create_storage_engine
 from agent_platform.worker.consumer import Worker
@@ -19,14 +20,17 @@ def main() -> None:
     executor = RunExecutor(AgentRuntime(OpenAICompatibleProvider(ModelSettings())))
     engine = create_storage_engine(settings)
     redis = Redis.from_url(settings.redis_url, socket_connect_timeout=5, socket_timeout=5)
-    worker = Worker(PostgresRunStore(engine), redis, executor,
-                    settings, f"worker-{uuid4()}")
+    event_redis = event_client(settings)
+    publisher = RunEventPublisher(event_redis, settings)
+    worker = Worker(PostgresRunStore(engine, publisher.status), redis, executor,
+                    settings, f"worker-{uuid4()}", publisher)
     try:
         worker.run_forever(Event())
     except KeyboardInterrupt:
         pass
     finally:
         redis.close()
+        event_redis.close()
         engine.dispose()
 
 

@@ -79,3 +79,17 @@ def test_executor_dispatch_preserves_deterministic_tasks():
     result = executor.execute(RunInput(task="agent", payload=REQUEST.model_dump()), 1)
     assert result == ExecutionSuccess(result={"text": "", "finish_reason": "stop", "usage": None})
     assert provider.requests == [REQUEST]
+
+
+def test_runtime_event_delivery_failure_does_not_change_result():
+    provider = FakeProvider([TextDelta(text="one"), TextDelta(text="two"), ModelCompleted(reason="stop")])
+    published = []
+
+    def unavailable(kind, data):
+        published.append((kind, data))
+        raise RuntimeError("private upstream detail")
+
+    outcome = AgentRuntime(provider).run(REQUEST, publish=unavailable)
+    assert outcome == ExecutionSuccess(result={"text": "onetwo", "finish_reason": "stop", "usage": None})
+    assert [kind for kind, _ in published] == ["model.text_delta", "model.text_delta", "model.completed"]
+    assert provider.requests == [REQUEST] and provider.closed

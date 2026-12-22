@@ -1,7 +1,9 @@
 from uuid import UUID, uuid4
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from redis.exceptions import ConnectionError
 from sqlalchemy import func, select
 
 from agent_platform.api import main
@@ -14,6 +16,9 @@ from test_storage import concurrently, engine
 @pytest.fixture
 def client(engine, monkeypatch):
     monkeypatch.setattr(main, "create_storage_engine", lambda: engine)
+    unavailable = Mock()
+    unavailable.eval.side_effect = ConnectionError("test event publisher unavailable")
+    monkeypatch.setattr(main, "event_client", lambda settings: unavailable)
     with TestClient(main.app) as client:
         yield client
 

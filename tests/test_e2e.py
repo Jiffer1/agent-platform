@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import socket
+import socketserver
+from select import select as socket_select
 import subprocess
 import sys
 import time
-from threading import Thread
+from threading import Event, Thread
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -18,7 +21,8 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 
 from agent_platform.storage import PostgresRunStore
-from agent_platform.storage.schema import outbox
+from agent_platform.storage.schema import outbox, runs
+from agent_platform.events import stream_key
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -202,6 +206,12 @@ def stack(tmp_path):
         engine = create_engine(env["AGENT_DATABASE_URL"])
         cleanup.callback(engine.dispose)
         cleanup.callback(redis.delete, env["AGENT_REDIS_STREAM"])
+        def delete_run_events():
+            with engine.connect() as connection:
+                keys = [stream_key(run_id) for run_id in connection.execute(select(runs.c.id)).scalars()]
+            if keys:
+                redis.delete(*keys)
+        cleanup.callback(delete_run_events)
         running = Stack(env, engine, redis, tmp_path)
         cleanup.callback(running.close)
         subprocess.run(
@@ -336,6 +346,7 @@ def test_dispatcher_outage_crash_and_duplicate_delivery(stack):
 @pytest.fixture
 def model_service():
     requests = []
+    gates = {prompt: Event() for prompt in ("streaming", "outage")}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -363,6 +374,8 @@ def model_service():
             event({"choices": [{"index": 0, "delta": {"content": "Hello "}, "finish_reason": None}]})
             if prompt == "interrupted" and attempt == 1:
                 return  # Close the connection after a delta, without [DONE].
+            if prompt in gates and not gates[prompt].wait(timeout=20):
+                return
             event({"choices": [{"index": 0, "delta": {"content": "world"}, "finish_reason": "stop"}]})
             event({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}})
             self.wfile.write(b"data: [DONE]\n\n")
@@ -372,14 +385,16 @@ def model_service():
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}/v1", requests
+            yield f"http://127.0.0.1:{server.server_port}/v1", requests, gates
         finally:
+            for gate in gates.values():
+                gate.set()
             server.shutdown()
             thread.join()
 
 
 def test_agent_run_lifecycle(stack, model_service):
-    base_url, requests = model_service
+    base_url, requests, _ = model_service
     stack.env.update({
         "AGENT_MODEL_BASE_URL": base_url,
         "AGENT_MODEL_API_KEY": "e2e-model-key",
@@ -451,3 +466,164 @@ def test_agent_run_lifecycle(stack, model_service):
     assert stack.get_run(interrupted_id) == failed
     assert stack.get_run(rate_id) == retried
     assert stack.get_run(child_id) == child
+
+
+@pytest.fixture
+def redis_proxy(stack):
+    """Cut only this test stack's TCP connections, leaving shared Redis intact."""
+    target = urlsplit(stack.env["AGENT_REDIS_URL"])
+    unavailable = Event()
+
+    class Relay(socketserver.BaseRequestHandler):
+        def handle(self):
+            if unavailable.is_set():
+                return
+            try:
+                with socket.create_connection((target.hostname, target.port or 6379), timeout=2) as upstream:
+                    while not unavailable.is_set():
+                        ready, _, _ = socket_select([self.request, upstream], [], [], 0.05)
+                        for source in ready:
+                            data = source.recv(65536)
+                            if not data:
+                                return
+                            destination = upstream if source is self.request else self.request
+                            destination.sendall(data)
+            except OSError:
+                return
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Relay) as server:
+        server.daemon_threads = True
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        userinfo = target.netloc.rsplit("@", 1)[0] + "@" if "@" in target.netloc else ""
+        stack.env["AGENT_REDIS_URL"] = urlunsplit(target._replace(netloc=f"{userinfo}127.0.0.1:{server.server_address[1]}"))
+        try:
+            yield unavailable
+        finally:
+            unavailable.set()
+            server.shutdown()
+            thread.join()
+
+
+def sse_frames(response):
+    frame = {}
+    for line in response.iter_lines():
+        if line.startswith(":"):
+            yield {"event": "heartbeat"}
+        elif not line:
+            if frame:
+                yield frame
+                frame = {}
+        else:
+            key, _, value = line.partition(":")
+            frame[key] = json.loads(value.lstrip()) if key == "data" else value.lstrip()
+
+
+def until_event(frames, kind):
+    for frame in frames:
+        if frame["event"] == kind:
+            return frame
+    pytest.fail(f"SSE ended before {kind}")
+
+
+def start_event_stack(stack, model_service):
+    base_url, _, _ = model_service
+    stack.env.update({
+        "AGENT_MODEL_BASE_URL": base_url, "AGENT_MODEL_API_KEY": "local-test-key",
+        "AGENT_MODEL_MODEL": "local-model", "AGENT_MODEL_TIMEOUT_SECONDS": "20",
+        "AGENT_EVENT_RETENTION_SECONDS": "60", "AGENT_EVENT_MAX_LENGTH": "100",
+        "AGENT_EVENT_READ_BATCH": "2",
+    })
+    stack.start_api()
+    stack.start_dispatcher()
+    stack.start_worker()
+
+
+def submit_prompt(stack, prompt):
+    return stack.submit("agent", {"messages": [{"role": "user", "content": prompt}]})
+
+
+def test_sse_reconnect_independent_readers_and_partial_failure(stack, model_service):
+    start_event_stack(stack, model_service)
+    _, requests, gates = model_service
+    assert stack.client.get(f"/runs/{uuid4()}/events").status_code == 404
+    run_id = submit_prompt(stack, "streaming")
+    path = f"/runs/{run_id}/events"
+    assert stack.client.get(path, headers={"Last-Event-ID": "bad"}).status_code == 422
+    with stack.client.stream("GET", path) as first:
+        assert first.status_code == 200 and "text/event-stream" in first.headers["content-type"]
+        frames = sse_frames(first)
+        delta = until_event(frames, "model.text_delta")
+        assert delta["data"]["data"] == {"text": "Hello "}
+        assert delta["data"]["attempt"] == 1
+        until_event(frames, "heartbeat")
+        assert stack.get_run(run_id)["status"] == "running"
+        with stack.client.stream("GET", path) as second:
+            other_frames = sse_frames(second)
+            assert until_event(other_frames, "model.text_delta")["id"] == delta["id"]
+            first.close()  # Another reader and the model both remain active.
+            gates["streaming"].set()
+            with stack.client.stream("GET", path, headers={"Last-Event-ID": delta["id"]}) as resumed:
+                resumed_frames = list(sse_frames(resumed))
+            assert [item["event"] for item in resumed_frames if item["event"] != "heartbeat"] == [
+                "model.text_delta", "model.completed", "run.completed",
+            ]
+            assert resumed_frames[0]["data"]["data"] == {"text": "world"}
+            assert until_event(other_frames, "run.completed")["id"] == resumed_frames[-1]["id"]
+    completed = stack.get_run(run_id)
+    assert completed["status"] == "succeeded" and completed["result"]["text"] == "Hello world"
+    stack.redis.xtrim(stream_key(UUID(run_id)), maxlen=1, approximate=False)
+    for headers in ({}, {"Last-Event-ID": delta["id"]}, {"Last-Event-ID": "999999999999999999-0"}):
+        with stack.client.stream("GET", path, headers=headers) as trimmed:
+            history = list(sse_frames(trimmed))
+        assert history[0]["event"] == "stream.reset" and history[-1]["event"] == "run.completed"
+    assert stack.get_run(run_id) == completed
+    failed_id = submit_prompt(stack, "interrupted")
+    with stack.client.stream("GET", f"/runs/{failed_id}/events") as response:
+        events = list(sse_frames(response))
+    assert [item["event"] for item in events if item["event"].startswith("model.")] == ["model.text_delta"]
+    assert events[-1]["event"] == "run.failed" and stack.get_run(failed_id)["result"] is None
+    assert len(requests) == 2
+
+
+def test_redis_outage_does_not_fail_or_repeat_agent_and_reconciles_events(stack, model_service, redis_proxy):
+    start_event_stack(stack, model_service)
+    _, requests, gates = model_service
+    run_id = submit_prompt(stack, "outage")
+    path = f"/runs/{run_id}/events"
+    key = stream_key(UUID(run_id))
+    with stack.client.stream("GET", path) as stream:
+        frames = sse_frames(stream)
+        first = until_event(frames, "model.text_delta")
+        redis_proxy.set()
+        until_event(frames, "stream.unavailable")
+        assert list(frames) == []
+        assert stack.client.get(path).status_code == 503
+        assert stack.get_run(run_id)["status"] == "running"
+        queued_id = submit_prompt(stack, "queued during outage")
+        assert stack.get_run(queued_id)["status"] == "queued"
+        gates["outage"].set()
+        completed = stack.wait_status(run_id, "succeeded")
+        assert completed["attempt"] == 1 and completed["result"]["text"] == "Hello world"
+        assert completed["result"]["usage"]["total_tokens"] == 5
+        assert len(requests) == 1 and stack.redis.ttl(key) == -1
+        assert all(json.loads(fields["event"])["type"] != "run.completed" for _, fields in stack.redis.xrange(key))
+    redis_proxy.clear()
+    wait_for(lambda: stack.redis.ttl(key) > 0, "retention repaired after Redis reconnect")
+    with stack.client.stream("GET", path, headers={"Last-Event-ID": first["id"]}) as restored:
+        terminal = until_event(sse_frames(restored), "run.completed")
+        assert "id" not in terminal  # PostgreSQL fallback, no Redis entry existed.
+    assert stack.get_run(run_id) == completed
+    queued = stack.wait_status(queued_id, "succeeded")
+    assert queued["attempt"] == 1 and queued["result"]["text"] == "Hello world"
+    # Re-deliver a completed Run's dispatch message after recovery.
+    stack.redis.xadd(stack.stream, {"run_id": run_id, "event_id": str(stack.outbox_event(run_id)["id"])})
+    wait_for(lambda: stack.redis.xpending(stack.stream, stack.group)["pending"] == 0
+             and stack.redis.xinfo_groups(stack.stream)[0]["lag"] == 0, "duplicate acknowledged")
+    assert len(requests) == 2 and stack.get_run(run_id) == completed
+    # Expired history still produces an explicit reset and a durable terminal record.
+    stack.redis.delete(key)
+    with stack.client.stream("GET", path, headers={"Last-Event-ID": first["id"]}) as expired:
+        events = list(sse_frames(expired))
+    assert events[0]["event"] == "stream.reset" and events[-1]["event"] == "run.completed"
+    assert stack.get_run(run_id) == completed
