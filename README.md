@@ -239,3 +239,7 @@ results = executor.execute_batch_sync([
 ```
 
 异步调用方使用 `await executor.execute_batch(calls)`。并发上限和每次工具调用的超时通过构造参数配置。同步工具超时后等待后台线程结束并返回 `execution_uncertain`，因此同步调用的实际等待时间可能超过配置的截止时间。完整注册、错误及取消契约见 [T08a 共享契约](tasks/contracts.md#t08a-工具执行)。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。
