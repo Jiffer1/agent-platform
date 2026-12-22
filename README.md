@@ -15,43 +15,113 @@
 
 使用 Python 3.12 和独立 Git worktree 开发各模块，以 `main` 为集成分支。
 
-在 PowerShell 中从仓库根目录执行：
+### 从干净 worktree 启动 MVP
+
+准备 Python 3.12、PostgreSQL 16 和 Redis 7 或更高版本，三个应用进程共享数据库和 Redis Stream。以下 PowerShell 命令从仓库根目录执行。
+
+创建独立 Python 环境并安装锁定的依赖：
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.lock
 Copy-Item .env.example .env
-.venv\Scripts\python.exe -m uvicorn agent_platform.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-另开终端验证健康检查和运行测试：
+使用 Docker 启动本地数据库和消息队列（也可通过 .env 配置已有的独立 PostgreSQL、Redis 实例）。示例密码仅为本地占位值。
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8000/health
-.venv\Scripts\python.exe -m pytest -q
+docker run -d --name agent-platform-postgres -e POSTGRES_USER=agent -e POSTGRES_PASSWORD=placeholder -e POSTGRES_DB=agent -p 127.0.0.1:5432:5432 postgres:16
+docker run -d --name agent-platform-redis -p 127.0.0.1:6379:6379 redis:7.4
+docker exec agent-platform-postgres pg_isready -U agent -d agent
+docker exec agent-platform-redis redis-cli ping
 ```
 
-健康检查返回 HTTP 200 和 `{"status":"ok"}`，表示 API 进程正常。健康检查及契约测试无需启动 PostgreSQL 或 Redis。后续模块使用 .env 配置各自的测试数据库及 Redis Stream。
-
-依赖由 `pyproject.toml` 声明，`requirements.lock` 固定含测试依赖的完整安装版本。Linux/macOS 使用 `.venv/bin/python` 和 `cp .env.example .env`。
-
-### PostgreSQL 迁移与存储测试
-
-准备独立的 PostgreSQL 16 数据库，并在 .env 设置 `AGENT_DATABASE_URL`（格式见配置示例）。从空数据库执行迁移：
+待 PostgreSQL 返回 accepting connections、Redis 返回 PONG 后，执行数据库迁移：
 
 ```powershell
 .venv\Scripts\python.exe -m alembic upgrade head
 .venv\Scripts\python.exe -m alembic current
 ```
 
-集成测试使用专用测试数据库连接，在其中创建每个用例独立的随机 schema，并在测试结束后清理该 schema。测试用户需有创建 schema 的权限。
+另开三个 PowerShell 终端，从同一 worktree 根目录分别启动 API、Outbox 投递器和 Worker：
+
+```powershell
+.venv\Scripts\python.exe -m uvicorn agent_platform.api.main:app --host 127.0.0.1 --port 8000
+```
+
+```powershell
+.venv\Scripts\python.exe -m agent_platform.dispatcher
+```
+
+```powershell
+.venv\Scripts\python.exe -m agent_platform.worker
+```
+
+三个进程均读取 .env 中的连接、Stream 和消费组设置。退出时可在各终端按 Ctrl+C 停止进程。
+
+### 提交、查询和重试任务
+
+在第四个终端验证健康检查（HTTP 200，返回 `{"status":"ok"}`），并提交确定性成功任务：
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health
+$body = @{ task = "echo"; payload = @{ message = "hello" } } | ConvertTo-Json
+$run = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/runs -ContentType 'application/json' -Body $body
+$run
+```
+
+提交返回 HTTP 202 和初始 queued 状态。重复查询直至终态：
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/runs/$($run.id)" | ConvertTo-Json -Depth 10
+```
+
+echo 成功时状态为 succeeded，result 与输入 payload 相同。可提交 fail 任务验证失败状态与 error：
+
+```powershell
+$failed = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/runs -ContentType 'application/json' -Body '{"task":"fail"}'
+Invoke-RestMethod "http://127.0.0.1:8000/runs/$($failed.id)" | ConvertTo-Json -Depth 10
+```
+
+待该 Run 状态为 failed 后，使用幂等键创建关联的新 Run。原 Run 保留执行历史：
+
+```powershell
+$key = [guid]::NewGuid().ToString()
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/runs/$($failed.id)/retry" -Headers @{ 'Idempotency-Key' = $key }
+```
+
+依赖由 `pyproject.toml` 声明，`requirements.lock` 固定含测试依赖的完整安装版本。Linux/macOS 使用 `.venv/bin/python` 和 `cp .env.example .env`。
+
+### 完整测试套件
+
+准备独立的 PostgreSQL 测试数据库和 Redis 测试连接。使用上述容器时，可创建单独的测试数据库：
+
+```powershell
+docker exec agent-platform-postgres createdb -U agent agent_test
+```
+
+存储和模块集成测试使用随机 schema，端到端测试使用随机名称的临时数据库并启动真实的三个应用进程。测试用户需拥有创建 schema 和数据库（CREATEDB）的权限。测试结束时会关闭启动的进程，清理各自创建的数据库、schema 和 Redis Stream。
 
 ```powershell
 $env:AGENT_TEST_DATABASE_URL = "postgresql+psycopg://agent:placeholder@localhost:5432/agent_test"
+$env:AGENT_TEST_REDIS_URL = "redis://localhost:6379/0"
 .venv\Scripts\python.exe -m pytest -q
+.venv\Scripts\python.exe -m pip check
 ```
 
-若未设置测试连接，PostgreSQL 集成测试会跳过。Redis 暂未参与存储测试。
+未设置相应测试连接时，该模块集成测试会跳过。完整验收应同时配置两个连接。仅运行端到端测试：
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_e2e.py -q
+```
+
+端到端测试覆盖提交及查询、成功及失败、非法输入、未知 Run、自动重试、blocked 恢复、运行中查询、服务重启、Worker 中断及人工重试，以及 Redis 不可用和 Outbox 重复投递恢复。测试将故障注入限制在专用子进程中。
+
+本地验证结束后，停止应用终端及本次启动的 Docker 容器：
+
+```powershell
+docker stop agent-platform-postgres agent-platform-redis
+```
 
 架构选项、开发顺序与依赖见 [MVP 实施计划](tasks/plan.md)，每个模块的验收标准见 [任务清单](tasks/todo.md)，API、Run 生命周期和存储接口见 [T01 共享契约](tasks/contracts.md)。
 
