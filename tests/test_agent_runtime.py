@@ -1,0 +1,67 @@
+import pytest
+
+from agent_platform.agent import AgentRuntime
+from agent_platform.contracts import ExecutionFailure, ExecutionSuccess
+from agent_platform.models import ModelCompleted, ModelError, ModelMessage, ModelRequest, ModelUsage, TextDelta
+
+
+REQUEST = ModelRequest(messages=[ModelMessage(role="user", content="Hello")])
+
+
+class FakeProvider:
+    def __init__(self, events):
+        self.events = events
+        self.closed = False
+        self.requests = []
+
+    def stream(self, request):
+        self.requests.append(request)
+        try:
+            for event in self.events:
+                if isinstance(event, Exception):
+                    raise event
+                yield event
+        finally:
+            self.closed = True
+
+
+@pytest.mark.parametrize("reason, usage", [
+    ("stop", ModelUsage(input_tokens=3, output_tokens=2, total_tokens=5)),
+    ("length", None),
+])
+def test_success(reason, usage):
+    provider = FakeProvider([TextDelta(text="你"), TextDelta(text="好"), ModelCompleted(reason=reason, usage=usage)])
+    result = AgentRuntime(provider).run(REQUEST)
+    assert result == ExecutionSuccess(result={
+        "text": "你好", "finish_reason": reason, "usage": usage.model_dump() if usage else None,
+    })
+    assert provider.requests == [REQUEST]
+    assert provider.closed
+
+
+@pytest.mark.parametrize("kind, code", [
+    ("safe_retry", "rate_limited"), ("failure", "authentication_failed"), ("blocked", "external_condition"),
+])
+def test_classified_error(kind, code):
+    provider = FakeProvider([ModelError(kind, code, "Safe error summary")])
+    outcome = AgentRuntime(provider).run(REQUEST)
+    assert isinstance(outcome, ExecutionFailure)
+    assert outcome.kind == kind and outcome.error.code == code
+    assert outcome.error.message == "Safe error summary"
+    assert provider.closed
+
+
+@pytest.mark.parametrize("events, code", [
+    ([TextDelta(text="partial")], "stream_interrupted"),
+    ([TextDelta(text="partial"), ModelError("failure", "timeout", "Timed out")], "timeout"),
+    ([TextDelta(text="partial"), ModelError("safe_retry", "rate_limited", "Rate limited")], "stream_interrupted"),
+    ([ModelCompleted(reason="stop"), ModelCompleted(reason="stop")], "invalid_response"),
+    ([ModelCompleted(reason="stop"), TextDelta(text="late")], "invalid_response"),
+    ([TextDelta(text="\x00"), ModelCompleted(reason="stop")], "invalid_response"),
+])
+def test_invalid_or_interrupted_stream(events, code):
+    provider = FakeProvider(events)
+    outcome = AgentRuntime(provider).run(REQUEST)
+    assert isinstance(outcome, ExecutionFailure)
+    assert outcome.kind == "failure" and outcome.error.code == code
+    assert provider.closed
