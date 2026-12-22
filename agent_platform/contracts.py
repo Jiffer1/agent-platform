@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue, Field, model_validator
 
-from agent_platform.models import ModelRequest
+from agent_platform.models import ModelMessage
 
 
 class RunStatus(StrEnum):
@@ -33,6 +33,11 @@ def can_transition(current: RunStatus, target: RunStatus) -> bool:
     return target in TRANSITIONS[current]
 
 
+class AgentRunPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: list[ModelMessage] = Field(min_length=1)
+
+
 class RunInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     task: Literal["echo", "fail", "retry", "block", "agent"]
@@ -41,7 +46,7 @@ class RunInput(BaseModel):
     @model_validator(mode="after")
     def validate_agent_payload(self) -> "RunInput":
         if self.task == "agent":
-            ModelRequest.model_validate(self.payload, extra="forbid")
+            AgentRunPayload.model_validate(self.payload)
         return self
 
 

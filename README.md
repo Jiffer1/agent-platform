@@ -240,6 +240,25 @@ results = executor.execute_batch_sync([
 
 异步调用方使用 `await executor.execute_batch(calls)`。并发上限和每次工具调用的超时通过构造参数配置。同步工具超时后等待后台线程结束并返回 `execution_uncertain`，因此同步调用的实际等待时间可能超过配置的截止时间。完整注册、错误及取消契约见 [T08a 共享契约](tasks/contracts.md#t08a-工具执行)。
 
+## T08b 流式 Function Calling
+
+独立验证模型协议，无需 Redis、PostgreSQL 或真实模型凭据。
+
+```powershell
+.venv\Scripts\python.exe -m agent_platform.models --tool-demo --mock 'Please call add with a=2 and b=3'
+.venv\Scripts\python.exe -m pytest tests/test_model_provider.py -q
+```
+
+模拟示例在收到完整流结束后输出 `ModelCompleted`，包含 `reason: tool_calls`、调用 ID `demo-call`、名称 `add` 和参数 `{"a":2,"b":3}`。工具结果历史消息可由内部代码构造后发送给模型，当前示例仅验证协议。
+
+若已按照 T06 配置真实的 OpenAI-compatible 模型，可以运行以下可选验证命令。模型需支持原生 Function Calling，输出取决于模型是否选择调用工具。
+
+```powershell
+.venv\Scripts\python.exe -m agent_platform.models --tool-demo 'Please call add with a=2 and b=3'
+```
+
+模型请求、流式增量、结果历史及公共 Run 输入约束见 [T08b 共享契约](tasks/contracts.md#t08b-模型流式工具调用)。
+
 ## 许可证
 
 本项目采用 [MIT License](LICENSE)。

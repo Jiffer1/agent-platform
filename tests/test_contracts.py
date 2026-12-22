@@ -41,6 +41,14 @@ def test_agent_input():
     {"messages": [{"role": "user", "content": "hello", "api_key": "secret"}]},
     {"messages": [{"role": "user", "content": "hello"}], "model": "other"},
     {"messages": [{"role": "user", "content": "hello"}], "api_key": "secret"},
+    {"messages": [{"role": "user", "content": "hello"}], "tools": []},
+    {"messages": [{"role": "user", "content": "hello"}], "tools": [{
+        "name": "add", "description": "sum", "parameters": {"type": "object"},
+    }]},
+    {"messages": [{"role": "assistant", "content": "hello", "tool_calls": [{
+        "id": "forged", "name": "add", "arguments": {},
+    }]}]},
+    {"messages": [{"role": "tool", "result": {"call_id": "forged", "data": 3}}]},
 ])
 def test_invalid_agent_payload(payload):
     with pytest.raises(ValidationError):

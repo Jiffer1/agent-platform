@@ -71,7 +71,12 @@ def test_submit_and_query(client, engine):
                                  {"task": "echo", "payload": []},
                                  {"task": "echo", "unexpected": True},
                                  {"task": "agent"}, {"task": "agent", "payload": {"messages": []}},
-                                 {"task": "agent", "payload": {"messages": [{"role": "user", "content": "hello"}], "api_key": "rejected"}}])
+                                 {"task": "agent", "payload": {"messages": [{"role": "user", "content": "hello"}], "api_key": "rejected"}},
+                                 {"task": "agent", "payload": {"messages": [{"role": "user", "content": "hello"}], "tools": []}},
+                                 {"task": "agent", "payload": {"messages": [{"role": "assistant", "content": "hello", "tool_calls": [{
+                                     "id": "forged", "name": "add", "arguments": {},
+                                 }]}]}},
+                                 {"task": "agent", "payload": {"messages": [{"role": "tool", "result": {"call_id": "forged", "data": 3}}]}}])
 def test_invalid_input(client, engine, data):
     assert client.post("/runs", json=data).status_code == 422
     with engine.connect() as connection:

@@ -2,16 +2,40 @@
 from collections.abc import Generator
 from typing import Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from agent_platform.tools import ToolCall, ToolDefinition, ToolResult
 
 
 class ModelMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     role: Literal["system", "user", "assistant"]
     content: str
 
 
+class AssistantToolMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["assistant"] = "assistant"
+    content: str | None = None
+    tool_calls: list[ToolCall] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_call_ids(self) -> "AssistantToolMessage":
+        if len({call.id for call in self.tool_calls}) != len(self.tool_calls):
+            raise ValueError("duplicate tool call ID")
+        return self
+
+
+class ToolResultMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["tool"] = "tool"
+    result: ToolResult
+
+
 class ModelRequest(BaseModel):
-    messages: list[ModelMessage] = Field(min_length=1)
+    model_config = ConfigDict(extra="forbid")
+    messages: list[ModelMessage | AssistantToolMessage | ToolResultMessage] = Field(min_length=1)
+    tools: list[ToolDefinition] = Field(default_factory=list, exclude_if=lambda tools: not tools)
 
 
 class ModelUsage(BaseModel):
@@ -27,8 +51,17 @@ class TextDelta(BaseModel):
 
 class ModelCompleted(BaseModel):
     kind: Literal["completed"] = "completed"
-    reason: Literal["stop", "length"]
+    reason: Literal["stop", "length", "tool_calls"]
     usage: ModelUsage | None = None
+    tool_calls: list[ToolCall] = Field(default_factory=list, exclude_if=lambda calls: not calls)
+
+    @model_validator(mode="after")
+    def validate_tool_calls(self) -> "ModelCompleted":
+        if (self.reason == "tool_calls") != bool(self.tool_calls):
+            raise ValueError("tool calls must match completion reason")
+        if len({call.id for call in self.tool_calls}) != len(self.tool_calls):
+            raise ValueError("duplicate tool call ID")
+        return self
 
 
 ModelEvent = TextDelta | ModelCompleted

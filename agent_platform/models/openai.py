@@ -1,10 +1,15 @@
 """Streaming Chat Completions adapter with conservative failure semantics."""
 import json
 from collections.abc import Generator, Iterator
+from dataclasses import dataclass
 
 import httpx
 from agent_platform.config import ModelSettings
-from agent_platform.models import ModelCompleted, ModelError, ModelEvent, ModelRequest, ModelUsage, TextDelta
+from agent_platform.models import (
+    AssistantToolMessage, ModelCompleted, ModelError, ModelEvent, ModelRequest,
+    ModelUsage, TextDelta, ToolResultMessage,
+)
+from agent_platform.tools import ToolCall
 
 
 def _invalid_response() -> ModelError:
@@ -23,14 +28,77 @@ def _sse_data(response: httpx.Response) -> Iterator[str]:
     # An event without its terminating blank line is incomplete.
 
 
-def _events(response: httpx.Response) -> Generator[ModelEvent, None, None]:
+@dataclass
+class _ToolCallParts:
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+
+    def append(self, delta: dict) -> None:
+        if delta.get("type") not in (None, "function"):
+            raise _invalid_response()
+        # A second introduction of the same index is ambiguous. Continuations
+        # carry fragments without introducing a new function call.
+        if self.id and delta.get("id") and delta.get("type") == "function":
+            raise _invalid_response()
+        function = delta.get("function")
+        if function is None:
+            function = {}
+        if not isinstance(function, dict):
+            raise _invalid_response()
+        for field, fragment in (("id", delta.get("id")), ("name", function.get("name")),
+                                ("arguments", function.get("arguments"))):
+            if fragment is not None:
+                if not isinstance(fragment, str):
+                    raise _invalid_response()
+                setattr(self, field, getattr(self, field) + fragment)
+
+    def complete(self) -> ToolCall:
+        arguments = json.loads(self.arguments)
+        if not self.id.strip() or not self.name.strip() or not isinstance(arguments, dict):
+            raise _invalid_response()
+        # Reject non-finite values and unpaired Unicode surrogates before returning JSON.
+        json.dumps(arguments, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.id.encode("utf-8")
+        self.name.encode("utf-8")
+        return ToolCall(id=self.id, name=self.name, arguments=arguments)
+
+
+def _append_tool_deltas(parts: dict[int, _ToolCallParts], deltas: list) -> None:
+    if not isinstance(deltas, list):
+        raise _invalid_response()
+    seen = set()
+    for delta in deltas:
+        index = delta["index"]
+        if type(index) is not int or index < 0 or index in seen:
+            raise _invalid_response()
+        seen.add(index)
+        parts.setdefault(index, _ToolCallParts()).append(delta)
+
+
+def _complete_tools(parts: dict[int, _ToolCallParts]) -> list[ToolCall]:
+    if not parts or sorted(parts) != list(range(len(parts))):
+        raise _invalid_response()
+    calls = [parts[index].complete() for index in sorted(parts)]
+    if len({call.id for call in calls}) != len(calls):
+        raise _invalid_response()
+    return calls
+
+
+def _events(response: httpx.Response, *, allow_tools: bool) -> Generator[ModelEvent, None, None]:
     reason = None
     usage = None
+    tool_parts: dict[int, _ToolCallParts] = {}
     for data in _sse_data(response):
         if data == "[DONE]":
             if reason is None:
                 raise _invalid_response()
-            yield ModelCompleted(reason=reason, usage=usage)
+            try:
+                calls = _complete_tools(tool_parts) if reason == "tool_calls" else []
+                completed = ModelCompleted(reason=reason, usage=usage, tool_calls=calls)
+            except (ValueError, TypeError):
+                raise _invalid_response() from None
+            yield completed
             return
         try:
             chunk = json.loads(data)
@@ -52,14 +120,21 @@ def _events(response: httpx.Response) -> Generator[ModelEvent, None, None]:
             if choice.get("index", 0) != 0 or reason is not None:
                 raise _invalid_response()
             delta = choice["delta"]
-            if delta.get("tool_calls") or delta.get("function_call") or delta.get("refusal"):
+            if delta.get("function_call") or delta.get("refusal"):
                 raise _invalid_response()
+            tool_deltas = delta.get("tool_calls")
+            if tool_deltas is not None:
+                if not isinstance(tool_deltas, list) or (tool_deltas and not allow_tools):
+                    raise _invalid_response()
+                _append_tool_deltas(tool_parts, tool_deltas)
             content = delta.get("content")
             if content is not None and not isinstance(content, str):
                 raise _invalid_response()
             finish = choice.get("finish_reason")
             if finish is not None:
-                if finish not in ("stop", "length"):
+                if finish not in ("stop", "length", "tool_calls"):
+                    raise _invalid_response()
+                if (finish == "tool_calls") != bool(tool_parts):
                     raise _invalid_response()
                 reason = finish
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -67,6 +142,23 @@ def _events(response: httpx.Response) -> Generator[ModelEvent, None, None]:
         if content:
             yield TextDelta(text=content)
     raise ModelError("failure", "stream_interrupted", "Model stream ended before completion")
+
+
+def _request_messages(request: ModelRequest) -> list[dict]:
+    messages = []
+    for message in request.messages:
+        if isinstance(message, AssistantToolMessage):
+            messages.append({"role": "assistant", "content": message.content, "tool_calls": [
+                {"id": call.id, "type": "function", "function": {
+                    "name": call.name, "arguments": json.dumps(call.arguments, ensure_ascii=False, allow_nan=False),
+                }} for call in message.tool_calls
+            ]})
+        elif isinstance(message, ToolResultMessage):
+            messages.append({"role": "tool", "tool_call_id": message.result.call_id,
+                             "content": message.result.model_dump_json(exclude={"call_id"})})
+        else:
+            messages.append(message.model_dump())
+    return messages
 
 
 def _check_status(status: int) -> None:
@@ -93,15 +185,17 @@ class OpenAICompatibleProvider:
         if (not key or not self.settings.model.strip() or not base.host
                 or base.scheme not in ("http", "https") or base.userinfo or base.query or base.fragment):
             raise ModelError("failure", "configuration_error", "Model settings are incomplete or invalid")
-        payload = {
-            "model": self.settings.model,
-            "messages": [message.model_dump() for message in request.messages],
-            "stream": True,
-        }
-        if self.settings.include_usage:
-            payload["stream_options"] = {"include_usage": True}
         response_started = False
         try:
+            payload = {
+                "model": self.settings.model,
+                "messages": _request_messages(request),
+                "stream": True,
+            }
+            if request.tools:
+                payload["tools"] = [{"type": "function", "function": tool.model_dump()} for tool in request.tools]
+            if self.settings.include_usage:
+                payload["stream_options"] = {"include_usage": True}
             with httpx.Client(timeout=self.settings.timeout_seconds, transport=self.transport) as client:
                 with client.stream(
                     "POST", str(base).rstrip("/") + "/chat/completions",
@@ -114,7 +208,7 @@ class OpenAICompatibleProvider:
                         raise _invalid_response()
                     response.encoding = "utf-8"
                     # Close the connection before exposing the terminal event.
-                    for event in _events(response):
+                    for event in _events(response, allow_tools=bool(request.tools)):
                         if isinstance(event, ModelCompleted):
                             break
                         yield event

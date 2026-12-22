@@ -139,3 +139,13 @@ SSE 在读取过程中检查 PostgreSQL 当前状态。收到有效 Run 终态�
 | `execution_uncertain` | 同步工具超过截止时间，等待线程实际退出后返回 |
 
 单个调用失败仍返回对应的结构化结果，其他调用继续执行。外部取消批次时取消协程、等待已启动的线程退出，再向调用方传播取消异常。同步工具必须由可信代码实现并保证能够结束，线程无法强制停止，因此同步超时可能延长整个批次的返回时间。任何错误均不会自动重试工具。工具执行模块在 T08a 独立运行，后续由 T08b 和 T08c 接入模型协议及 Agent Runtime。
+
+## T08b 模型流式工具调用
+
+内部 `ModelRequest` 增加可选 `tools: list[ToolDefinition]`，默认空列表。历史消息仍支持 `ModelMessage(role, content)`，并支持 `AssistantToolMessage(content, tool_calls)` 和 `ToolResultMessage(result)`，分别表示 assistant 发起的一组调用以及单个工具结果。两个新消息类型固定角色为 assistant 和 tool，复用 T08a 的 `ToolCall` 和 `ToolResult`。assistant 调用列表非空且 ID 唯一，文本内容可为 null。
+
+OpenAI-compatible 适配器将定义转换为 `{"type":"function","function":{...}}`，空工具列表省略 `tools` 字段。assistant 历史消息的每个调用携带原调用 ID、`type: function`、名称及 JSON 字符串形式的参数。tool 消息携带 `tool_call_id`，其 `content` 为 JSON 字符串，内容为工具结果的 `data` 和 `error` 字段。公开 `POST /runs` 的 agent payload 继续使用 `AgentRunPayload` 校验，仍仅接受文本消息，任何工具定义、assistant 调用历史或 tool 结果消息均返回 422，且不会创建 Run 或 Outbox 记录。
+
+流式 `TextDelta` 仍按到达顺序交付。适配器按非负整数调用 index 分组累积 ID、名称和参数字符串片段，显式重复引入同一 index 或单帧重复 index 均拒绝。只有在收到 `finish_reason=tool_calls` 和完整 SSE `[DONE]` 后才交付 `ModelCompleted(reason="tool_calls", tool_calls=[...], usage=...)`，调用按连续 index 升序排列。每个调用必须具备非空、唯一 ID，非空名称及可解析为 JSON 对象的完整参数。调用名称及参数 Schema 的业务合法性由 T08a 执行器校验。`stop`、`length` 完成时调用列表为空，原文本流序列化保持兼容。
+
+无工具定义的请求不接受工具调用响应。缺失正常完成、调用未完成、重复或冲突的 index/ID、非法参数或其他不一致的完成原因都报告 `ModelError(kind="failure")`，不交付完整调用事件。传输错误、断流和超时遵循 T06 原有错误契约，不自动重试结果不确定的调用。T08b 的独立验证仅检查模型协议，工具执行及多轮 Runtime 集成留待 T08c。
