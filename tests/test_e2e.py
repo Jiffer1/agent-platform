@@ -357,7 +357,8 @@ def model_service():
             requests.append((self.path, self.headers.get("Authorization"), body))
             prompt = body["messages"][-1]["content"]
             attempt = sum(item[2]["messages"][-1]["content"] == prompt for item in requests)
-            if prompt == "auth" or (prompt == "rate limit" and attempt == 1):
+            if prompt == "auth" or (attempt == 1 and (
+                    prompt == "rate limit" or body["messages"][-1]["role"] == "tool")):
                 self.send_response(401 if prompt == "auth" else 429)
                 self.end_headers()
                 self.wfile.write(b"private upstream error")
@@ -372,6 +373,13 @@ def model_service():
                 self.wfile.flush()
 
             event({"choices": [{"index": 0, "delta": {"content": "Hello "}, "finish_reason": None}]})
+            if prompt == "calculate":
+                calls = [{"index": i, "id": f"call-{i}", "type": "function", "function": {
+                    "name": "add", "arguments": json.dumps({"a": i, "b": 3})}} for i in range(2)]
+                event({"choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]})
+                event({"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
             if prompt == "interrupted" and attempt == 1:
                 return  # Close the connection after a delta, without [DONE].
             if prompt in gates and not gates[prompt].wait(timeout=20):
@@ -554,7 +562,7 @@ def test_sse_reconnect_independent_readers_and_partial_failure(stack, model_serv
         assert first.status_code == 200 and "text/event-stream" in first.headers["content-type"]
         frames = sse_frames(first)
         delta = until_event(frames, "model.text_delta")
-        assert delta["data"]["data"] == {"text": "Hello "}
+        assert delta["data"]["data"] == {"round": 1, "text": "Hello "}
         assert delta["data"]["attempt"] == 1
         until_event(frames, "heartbeat")
         assert stack.get_run(run_id)["status"] == "running"
@@ -568,7 +576,7 @@ def test_sse_reconnect_independent_readers_and_partial_failure(stack, model_serv
             assert [item["event"] for item in resumed_frames if item["event"] != "heartbeat"] == [
                 "model.text_delta", "model.completed", "run.completed",
             ]
-            assert resumed_frames[0]["data"]["data"] == {"text": "world"}
+            assert resumed_frames[0]["data"]["data"] == {"round": 1, "text": "world"}
             assert until_event(other_frames, "run.completed")["id"] == resumed_frames[-1]["id"]
     completed = stack.get_run(run_id)
     assert completed["status"] == "succeeded" and completed["result"]["text"] == "Hello world"
@@ -627,3 +635,29 @@ def test_redis_outage_does_not_fail_or_repeat_agent_and_reconciles_events(stack,
         events = list(sse_frames(expired))
     assert events[0]["event"] == "stream.reset" and events[-1]["event"] == "run.completed"
     assert stack.get_run(run_id) == completed
+
+
+def test_tool_loop(stack, model_service):
+    stack.env["AGENT_RUNTIME_RETRY_DELAY_SECONDS"] = "0"
+    start_event_stack(stack, model_service)
+    _, requests, _ = model_service
+    run_id = submit_prompt(stack, "calculate")
+    record = stack.wait_status(run_id, "succeeded")
+    assert record["attempt"] == 1
+    assert record["result"] == {"text": "Hello world", "finish_reason": "stop",
+                                "usage": {"input_tokens": 7, "output_tokens": 4, "total_tokens": 11}}
+    assert len(requests) == 3 and requests[1] == requests[2]
+    assert requests[0][2]["tools"][0]["function"]["name"] == "add"
+    messages = requests[1][2]["messages"]
+    assert messages[-3]["content"] == "Hello "
+    assert [(m["tool_call_id"], json.loads(m["content"])["data"]) for m in messages[-2:]] == [
+        ("call-0", 3), ("call-1", 4)]
+    with stack.client.stream("GET", f"/runs/{run_id}/events") as response:
+        events = [frame["data"] for frame in sse_frames(response)
+                  if frame["event"].startswith(("model.", "tool."))]
+    assert [(e["type"], e["data"]["round"]) for e in events] == [
+        ("model.text_delta", 1), ("model.completed", 1),
+        ("tool.requested", 1), ("tool.requested", 1),
+        ("tool.completed", 1), ("tool.completed", 1),
+        ("model.retrying", 2), ("model.text_delta", 2), ("model.text_delta", 2),
+        ("model.completed", 2)]

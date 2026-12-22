@@ -3,6 +3,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import math
+from time import monotonic
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -71,7 +72,7 @@ class ToolExecutor:
         except Exception:
             return _failure(call, "execution_error", "Tool execution failed")
 
-    async def execute_batch(self, calls: list[ToolCall]) -> list[ToolResult]:
+    async def execute_batch(self, calls: list[ToolCall], *, deadline: float | None = None) -> list[ToolResult]:
         """One batch per Run at a time; consecutive parallel-safe calls may overlap."""
         if len({call.id for call in calls}) != len(calls):
             raise ValueError("tool call IDs must be unique within a batch")
@@ -80,6 +81,8 @@ class ToolExecutor:
         with ThreadPoolExecutor(max_workers=self.max_concurrency) as pool:
             async def execute_limited(call: ToolCall) -> ToolResult:
                 async with semaphore:
+                    if deadline is not None and monotonic() >= deadline:
+                        return _failure(call, "timeout", "Run time budget exhausted")
                     return await self._execute_one(call, pool)
 
             parallel_calls: list[ToolCall] = []
@@ -101,6 +104,6 @@ class ToolExecutor:
             await flush_parallel()
         return results
 
-    def execute_batch_sync(self, calls: list[ToolCall]) -> list[ToolResult]:
+    def execute_batch_sync(self, calls: list[ToolCall], *, deadline: float | None = None) -> list[ToolResult]:
         """Entry point for synchronous callers without an active event loop."""
-        return asyncio.run(self.execute_batch(calls))
+        return asyncio.run(self.execute_batch(calls, deadline=deadline))

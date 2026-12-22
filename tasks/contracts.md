@@ -149,3 +149,13 @@ OpenAI-compatible 适配器将定义转换为 `{"type":"function","function":{..
 流式 `TextDelta` 仍按到达顺序交付。适配器按非负整数调用 index 分组累积 ID、名称和参数字符串片段，显式重复引入同一 index 或单帧重复 index 均拒绝。只有在收到 `finish_reason=tool_calls` 和完整 SSE `[DONE]` 后才交付 `ModelCompleted(reason="tool_calls", tool_calls=[...], usage=...)`，调用按连续 index 升序排列。每个调用必须具备非空、唯一 ID，非空名称及可解析为 JSON 对象的完整参数。调用名称及参数 Schema 的业务合法性由 T08a 执行器校验。`stop`、`length` 完成时调用列表为空，原文本流序列化保持兼容。
 
 无工具定义的请求不接受工具调用响应。缺失正常完成、调用未完成、重复或冲突的 index/ID、非法参数或其他不一致的完成原因都报告 `ModelError(kind="failure")`，不交付完整调用事件。传输错误、断流和超时遵循 T06 原有错误契约，不自动重试结果不确定的调用。T08b 的独立验证仅检查模型协议，工具执行及多轮 Runtime 集成留待 T08c。
+
+## T08c 多轮 Agent
+
+Worker 为每个 agent Run 注入静态工具定义。每轮完整收到工具请求后，按 ID 和原始顺序追加 assistant 调用及 tool 结果，再开始新一轮。最终 `result.text` 仅包含回答轮文本，`usage` 汇总全部正常完成轮次，缺任一轮则为 null。公共输入保持 T08b 约束。
+
+模型事件的 data 新增从 1 开始的 `round`。后续轮次限流等明确安全错误仅重试当前请求，事件 `model.retrying` 携带 round、retry（从 1 开始）、code、delay_seconds。首次请求沿用 Run 级安全重试。部分输出、结果不确定及后续轮重试耗尽时失败，人工重试仍创建新 Run。
+
+`tool.requested` 表示批次接纳，`tool.completed` 和 `tool.failed` 在批次结束发布。三者携带 round、call_id 和 name，成功时 result 为内置 add 的整数或 null，失败时 code 为工具错误码。执行不确定停止后续模型请求，其他工具错误回填模型。事件发布均为尽力投递，沿用租约与 attempt 检查。
+
+默认 10 轮、20 次工具、后续每轮 3 次额外重试、300 秒，退避 1、2、3 秒，工具并发 4、单次超时 10 秒。最后允许轮次仍请求工具、整个批次超出剩余额度、到达运行截止时间时分别以 `round_limit_exceeded`、`tool_limit_exceeded`、`run_timeout` 终止，不再启动后续操作。

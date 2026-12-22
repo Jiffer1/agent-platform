@@ -262,3 +262,13 @@ results = executor.execute_batch_sync([
 ## 许可证
 
 本项目采用 [MIT License](LICENSE)。
+
+## T08c 多轮执行与工具事件
+
+Worker 启动时自动注册服务端的 `add` 工具。按 T07 的方式提交用户消息，例如“请并行调用 add 计算 2+3 和 5+7，再说明结果”，按 T07a 订阅 SSE。模型是否选择调用工具取决于兼容服务。使用本地受控模型验证多工具、限流及结果回填，需先设置测试数据库和 Redis 连接。
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_e2e.py::test_tool_loop tests/test_tool_loop.py -q
+```
+
+`.env.example` 的 `AGENT_RUNTIME_` 配置分别控制逻辑轮数、工具总调用数、后续每轮额外重试次数、运行秒数、线性退避基数（秒）、工具并发与单工具超时（秒）。修改后重启 Worker。运行预算按单调时钟检查，已开始的同步调用可能晚于截止时间退出。客户端按 attempt、round 区分中间文本与最终回答，完整结果通过 Run 查询校正。
