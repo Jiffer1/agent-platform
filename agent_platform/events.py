@@ -16,7 +16,7 @@ from agent_platform.config import Settings
 from agent_platform.contracts import RunClaim, RunRecord, RunStatus, RunStore
 
 logger = logging.getLogger(__name__)
-EventType = Literal["run.status_changed", "model.text_delta", "model.completed", "model.retrying",
+EventType = Literal["run.recovered", "run.status_changed", "model.text_delta", "model.completed", "model.retrying",
                     "tool.requested", "tool.completed", "tool.failed", "run.completed", "run.failed"]
 EventSink = Callable[[EventType, dict[str, JsonValue]], None]
 TERMINAL = frozenset({RunStatus.SUCCEEDED, RunStatus.FAILED})

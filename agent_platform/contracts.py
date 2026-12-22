@@ -20,7 +20,7 @@ class RunStatus(StrEnum):
 TRANSITIONS = {
     RunStatus.QUEUED: frozenset({RunStatus.RUNNING}),
     RunStatus.RUNNING: frozenset({
-        RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.RETRYING, RunStatus.BLOCKED
+        RunStatus.QUEUED, RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.RETRYING, RunStatus.BLOCKED
     }),
     RunStatus.RETRYING: frozenset({RunStatus.QUEUED, RunStatus.FAILED}),
     RunStatus.BLOCKED: frozenset({RunStatus.QUEUED, RunStatus.FAILED}),
@@ -61,6 +61,7 @@ class RunAccepted(BaseModel):
 
 
 class RunRecord(BaseModel):
+    recovery_count: int = 0
     conversation_id: UUID | None = None
     message_no: int | None = None
     user_id: UUID | None = None

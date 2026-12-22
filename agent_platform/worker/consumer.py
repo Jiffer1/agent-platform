@@ -93,6 +93,9 @@ class Worker:
             # Start lease renewal before any best-effort network operation.
             if self.events is not None:
                 safely_notify(self.events.status, claim.run)
+                if claim.run.recovery_count:
+                    safely_notify(self.events.scope(claim, self.store), "run.recovered",
+                                  {"recovery_count": claim.run.recovery_count})
             try:
                 if isinstance(self.executor, RunExecutor):
                     outcome = self.executor.execute(claim.run.input, claim.run.attempt,

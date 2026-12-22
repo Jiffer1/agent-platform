@@ -12,12 +12,14 @@ from agent_platform.models import (
     AssistantToolMessage, ModelCompleted, ModelError, ModelProvider, ModelRequest,
     TextDelta, ToolResultMessage,
 )
-from agent_platform.tools import ToolExecutor
+from agent_platform.tools import ToolExecutor, ToolResult
+from agent_platform.storage.checkpoint import prepare
 
 
 class RuntimeSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="AGENT_RUNTIME_",
                                       extra="ignore", allow_inf_nan=False)
+    max_recoveries: NonNegativeInt = 2
     max_rounds: PositiveInt = 10
     max_tool_calls: NonNegativeInt = 20
     max_retries: NonNegativeInt = 3
@@ -74,7 +76,7 @@ class AgentRuntime:
         return text, completed
 
     def _model_round(self, request, number, emit, deadline, journal):
-        retries = 0
+        retries = journal.progress["retries"] if journal else 0
         while True:
             _check_time(deadline)
             if journal:
@@ -110,6 +112,8 @@ class AgentRuntime:
     def _loop(self, request, publish, journal):
         deadline = monotonic() + self.limits.timeout_seconds
         definitions = self.tools.registry.definitions() if self.tools else []
+        if journal:
+            deadline = prepare(journal, self, definitions)
         history = list(request.messages)
         used = 0
         usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -120,9 +124,15 @@ class AgentRuntime:
                     safely_notify(publish, kind, {"round": number, **data})
 
             current = self.context.select(ModelRequest(messages=history, tools=definitions))
-            text, completed = self._model_round(current, number, emit, deadline, journal)
+            stored = journal.models.get(number) if journal else None
+            if stored:
+                text = stored["text"]
+                completed = ModelCompleted.model_validate(stored)
+            else:
+                text, completed = self._model_round(current, number, emit, deadline, journal)
             tokens = completed.usage.model_dump() if completed.usage else None
-            emit("model.completed", finish_reason=completed.reason, usage=tokens)
+            if not stored:
+                emit("model.completed", finish_reason=completed.reason, usage=tokens)
             if tokens is None:
                 usage = None
             elif usage is not None:
@@ -138,11 +148,16 @@ class AgentRuntime:
             if self.tools is None or used + len(calls) > self.limits.max_tool_calls:
                 raise ModelError("failure", "tool_limit_exceeded", "Tool batch exceeds remaining budget")
             used += len(calls)
-            for call in calls:
+            prior = journal.results if journal else {}
+            pending = [c for c in calls if (number, c.id) not in prior]
+            for call in pending:
                 emit("tool.requested", call_id=call.id, name=call.name)
             _check_time(deadline)
-            results = self.tools.execute_batch_sync(calls, deadline=deadline, journal=journal, number=number)
-            for call, result in zip(calls, results, strict=True):
+            fresh = self.tools.execute_batch_sync(pending, deadline=deadline, journal=journal,
+                                                  number=number) if pending else []
+            by_id = {r.call_id: r for r in fresh}
+            results = [by_id.get(c.id) or ToolResult.model_validate(prior[number, c.id]) for c in calls]
+            for call, result in zip(pending, fresh, strict=True):
                 if result.error:
                     emit("tool.failed", call_id=call.id, name=call.name, code=result.error.code)
                 else:

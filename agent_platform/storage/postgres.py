@@ -10,6 +10,7 @@ from agent_platform.contracts import (
     ExecutionFailure, ExecutionSuccess, OutboxClaim, OutboxEvent, RunClaim,
     RunConflict, RunError, RunInput, RunNotFound, RunRecord, RunStatus,
 )
+from agent_platform.storage.checkpoint import recover
 from agent_platform.storage.schema import outbox, runs
 from agent_platform.events import safely_notify
 
@@ -182,7 +183,7 @@ class PostgresRunStore:
                 values.update(status=RunStatus.SUCCEEDED, result=outcome.result)
             else:
                 values.update(status=RunStatus.FAILED, error=outcome.error.model_dump(mode="json"))
-                if outcome.kind == "safe_retry" and row["attempt"] < max_attempts:
+                if outcome.kind == "safe_retry" and row["attempt"] - row["recovery_count"] < max_attempts:
                     values.update(status=RunStatus.RETRYING, finished_at=None,
                                   next_attempt_at=now + timedelta(seconds=retry_delay_seconds))
                 elif outcome.kind == "blocked":
@@ -201,8 +202,17 @@ class PostgresRunStore:
                     runs.c.claim_expires_at <= func.clock_timestamp(),
                 ).order_by(runs.c.claim_expires_at, runs.c.id).limit(limit).with_for_update(skip_locked=True)
             ).scalars().all()
+            restored = []
+            now = _now(connection)
+            for rid in expired:
+                if recover(connection, rid, now):
+                    connection.execute(update(runs).where(runs.c.id == rid).values(
+                        status=RunStatus.QUEUED, claim_token=None, claim_expires_at=None,
+                        recovery_count=runs.c.recovery_count + 1))
+                    _enqueue(connection, rid, now)
+                    restored.append(rid)
             error = RunError(code="execution_uncertain", message="Execution lease expired")
-            records = connection.execute(update(runs).where(runs.c.id.in_(expired)).values(
+            records = connection.execute(update(runs).where(runs.c.id.in_(set(expired) - set(restored))).values(
                 status=RunStatus.FAILED, finished_at=_now(connection),
                 claim_token=None, claim_expires_at=None, error=error.model_dump(mode="json"),
             ).returning(runs)).mappings().all()

@@ -6,6 +6,7 @@ from uuid import uuid4
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from agent_platform.storage import checkpoint
 from agent_platform.storage.postgres import _locked_run, _now, _valid_claim
 
 
@@ -30,6 +31,10 @@ class Journal:
         step = uuid4()
         with self.engine.begin() as conn:
             row = self.lock(conn)
+            cp = checkpoint.load(conn, self.run_id)
+            if (not cp or cp["deadline"] <= _now(conn) or cp["progress"]["round"] != number
+                    or cp["phase"] not in (("model","retry") if model else ("tools",))):
+                raise RuntimeError("invalid execution boundary")
             conn.execute(text("""
                 INSERT INTO steps(id,run_id,seq,attempt,round,request_no,kind,call_id,
                                   name,provider,status,request)
@@ -64,7 +69,9 @@ class Journal:
             """), dict(status="failed" if error else "succeeded", result=encode(result),
                        error=encode(error), usage=encode((result or {}).get("usage")),
                        step=step, run=self.run_id, attempt=self.claim.run.attempt)).mappings().first()
-            if not saved:
+            if saved:
+                checkpoint.advance(conn, saved)
+            else:
                 prior = conn.execute(text("""
                     SELECT result,error FROM steps WHERE id=:step AND run_id=:run
                         AND attempt=:attempt AND status!='running'

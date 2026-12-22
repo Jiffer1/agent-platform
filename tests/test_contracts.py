@@ -58,7 +58,7 @@ def test_invalid_agent_payload(payload):
 def test_all_state_transitions():
     allowed = {
         ("queued", "running"),
-        ("running", "succeeded"), ("running", "failed"),
+        ("running", "queued"), ("running", "succeeded"), ("running", "failed"),
         ("running", "retrying"), ("running", "blocked"),
         ("retrying", "queued"), ("retrying", "failed"),
         ("blocked", "queued"), ("blocked", "failed"),

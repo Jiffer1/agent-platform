@@ -293,3 +293,5 @@ Invoke-RestMethod "$base/conversations/$($chat.id)/messages"
 ```
 
 使用 `Invoke-RestMethod "$base/runs/$($run.id)/steps?offset=0&limit=50"` 查询模型各轮、重试及工具记录。详见 [Trace 字段](tasks/contracts.md#t09-执行记录)。
+
+Worker 自动扫描过期租约，按 [Checkpoint 契约](tasks/contracts.md#t10-断点恢复) 接续。可用 `python -m pytest tests/test_checkpoint.py -q` 验证真实 Worker 中断、部分工具完成和终态前恢复。通过 AGENT_RUNTIME_MAX_RECOVERIES 限制自动恢复次数。

@@ -175,3 +175,9 @@ API 固定初始快照，Runtime 在各轮动态移除最早的完整问答对�
 ## T09 执行记录
 
 GET /runs/{id}/steps 返回本人 Run 的步骤数组，按 seq 升序，offset 默认 0，limit 默认 50、上限 100。每条含稳定 id、attempt、round、kind、name、provider、request_no 或 call_id、started_at、finished_at、status、request、result、usage、error。并行工具以登记顺序编号，使用轮次和调用 ID 关联结果。模型 request 是当轮裁剪后的完整 ModelRequest 快照，含系统消息、工具定义及前序结果，可直接反序列化，不需要读取已变更的会话。未包含连接凭据。模型 result 含 text 和完成事件，失败时可能只有部分文本；工具 result 为 ToolResult。running 表示已登记但尚无权威结果，不能直接重放。结果持久化最多尝试三次，按 Step ID 和有效租约校验幂等性。
+
+## T10 断点恢复
+
+仅在租约过期、有有效 Checkpoint、全部 Step 已确认且预算允许时，扫描器才可将 running 原子转 queued 并写 Outbox。无可靠进度或存在未确认外部调用时仍按 execution_uncertain 失败。Checkpoint 引用初始 Run 及已完成 Step ID，记录阶段、待调用、轮次、重试、工具计数、配置和原始截止时间。工具结果以 Run 行锁串行合并。新 Worker 校验配置，用确定性历史选择和已保存结果重建上下文，只发起剩余操作。工具实现或上下文算法不兼容变动需提升 checkpoint 配置版本。人工重试创建新 Run。
+
+RunRecord.recovery_count 是累计自动恢复次数。新领取后发送 run.recovered，客户端按 attempt 丢弃旧事件，重新查询 steps，按轮次和调用 ID 去重。终态仍以 Run 为准。默认允许两次自动恢复，等待时间计入 deadline。

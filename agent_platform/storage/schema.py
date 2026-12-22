@@ -47,6 +47,7 @@ runs = Table(
     Column("error", JSONB(none_as_null=True)),
     Column("retry_of_run_id", Uuid, ForeignKey("runs.id")),
     Column("retry_request_id", Uuid),
+    Column("recovery_count", Integer, nullable=False, server_default=text("0")),
     Column("attempt", Integer, nullable=False, server_default=text("0")),
     Column("claim_token", Uuid),
     Column("claim_expires_at", DateTime(timezone=True)),
