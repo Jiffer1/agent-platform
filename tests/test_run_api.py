@@ -20,6 +20,9 @@ def client(engine, monkeypatch):
     unavailable.eval.side_effect = ConnectionError("test event publisher unavailable")
     monkeypatch.setattr(main, "event_client", lambda settings: unavailable)
     with TestClient(main.app) as client:
+        client.headers["X-CSRF-Protection"] = "1"
+        response = client.post("/auth/register", json={"username": "tester", "password": "passphrase"})
+        assert response.status_code == 201, response.text
         yield client
 
 

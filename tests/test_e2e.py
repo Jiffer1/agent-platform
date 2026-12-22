@@ -125,6 +125,10 @@ class Stack:
                 return False
 
         wait_for(ready, "API health")
+        if "agent_session" not in self.client.cookies:
+            self.client.headers["X-CSRF-Protection"] = "1"
+            result = self.client.post("/auth/register", json={"username": "tester", "password": "passphrase"})
+            assert result.status_code == 201, result.text
 
     def start_dispatcher(self, **kwargs):
         return self.start("dispatcher", "-m", "agent_platform.dispatcher", **kwargs)

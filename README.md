@@ -1,15 +1,6 @@
 # Agent Platform
 
-云端 Agent 平台，提供异步任务提交、执行状态跟踪和结果查询。
-
-## MVP
-
-- 提交任务并创建 Run。
-- 查询 Run 状态：`queued`、`running`、`retrying`、`blocked`、`succeeded`、`failed`。
-- 在后台执行一个可重复验证的任务。
-- 持久化执行结果或失败信息，供客户端查询。
-
-第一版先验证任务执行完整链路。模型接入、工具调用、权限体系、多租户及分布式部署根据后续需求逐步设计。
+异步对话平台，提供用户名密码登录、独立会话、实时模型与工具输出、执行记录、安全恢复和额度管理。
 
 ## 开发
 
@@ -58,6 +49,23 @@ docker exec agent-platform-redis redis-cli ping
 ```
 
 三个进程均读取 .env 中的连接、Stream 和消费组设置。退出时可在各终端按 Ctrl+C 停止进程。
+
+## 身份与访问
+
+先注册或登录，再调用下文的业务接口。详见 [账户与管理操作](tasks/auth.md)。在同一 PowerShell 终端执行以下示例，后续 Invoke-RestMethod 自动携带会话和防伪请求头。仅在专用开发终端设置这些默认参数，避免将凭据用于其他请求。
+
+```powershell
+$base = 'http://127.0.0.1:8000'
+$headers = @{'X-CSRF-Protection'='1'}
+$credentials = Get-Credential -Message '使用开发账户'
+$body = @{username=$credentials.UserName; password=$credentials.GetNetworkCredential().Password} | ConvertTo-Json
+Invoke-RestMethod "$base/auth/register" -Method Post -ContentType application/json -Body $body -Headers $headers -SessionVariable login
+# 已有用户将 register 改为 login
+$login.Headers['X-CSRF-Protection'] = '1'
+$PSDefaultParameterValues['Invoke-RestMethod:WebSession'] = $login
+```
+
+下文 curl.exe 订阅 SSE 时额外传入 `-b $login.Cookies.GetCookieHeader([uri]$base)`，请勿共享 Cookie。结束后执行 `Invoke-RestMethod "$base/auth/logout" -Method Post`。
 
 ### 提交、查询和重试任务
 

@@ -159,3 +159,7 @@ Worker 为每个 agent Run 注入静态工具定义。每轮完整收到工具�
 `tool.requested` 表示批次接纳，`tool.completed` 和 `tool.failed` 在批次结束发布。三者携带 round、call_id 和 name，成功时 result 为内置 add 的整数或 null，失败时 code 为工具错误码。执行不确定停止后续模型请求，其他工具错误回填模型。事件发布均为尽力投递，沿用租约与 attempt 检查。
 
 默认 10 轮、20 次工具、后续每轮 3 次额外重试、300 秒，退避 1、2、3 秒，工具并发 4、单次超时 10 秒。最后允许轮次仍请求工具、整个批次超出剩余额度、到达运行截止时间时分别以 `round_limit_exceeded`、`tool_limit_exceeded`、`run_timeout` 终止，不再启动后续操作。
+
+## T11 登录与所有权
+
+[认证契约](auth.md) 适用于全部业务接口。POST /auth/register 和 /auth/login 设置 HttpOnly Cookie，GET /auth/me 返回 id、username、role，POST /auth/logout 撤销。写请求必须带 X-CSRF-Protection: 1。同源浏览器自动携带 Cookie。未登录返回 401，其他用户资源与无归属历史记录返回 404。管理员也受内容归属约束。RunRecord 增加 user_id，服务端从登录会话确定，派生资源通过父 Run 或 Conversation 授权。

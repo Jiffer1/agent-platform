@@ -27,11 +27,12 @@ def _enqueue(connection: Connection, run_id: UUID, now: datetime) -> None:
 
 
 def _create_run(connection: Connection, input: RunInput, *,
+                user_id: UUID | None = None,
                 retry_of_run_id: UUID | None = None, request_id: UUID | None = None) -> RunRecord:
     now = _now(connection)
     row = connection.execute(
         insert(runs).values(
-            id=uuid4(), input=input.model_dump(mode="json"), status=RunStatus.QUEUED,
+            id=uuid4(), user_id=user_id, input=input.model_dump(mode="json"), status=RunStatus.QUEUED,
             created_at=now, retry_of_run_id=retry_of_run_id, retry_request_id=request_id,
         ).returning(runs)
     ).mappings().one()
@@ -71,22 +72,28 @@ class PostgresRunStore:
         if self.on_status is not None:
             safely_notify(self.on_status, record)
 
-    def create(self, input: RunInput) -> RunRecord:
+    def create(self, input: RunInput, *, user_id: UUID | None = None) -> RunRecord:
         with self.engine.begin() as connection:
-            record = _create_run(connection, input)
+            record = _create_run(connection, input, user_id=user_id)
         self._notify(record)
         return record
 
-    def get(self, run_id: UUID) -> RunRecord | None:
+    def get(self, run_id: UUID, *, user_id: UUID | None = None) -> RunRecord | None:
         with self.engine.connect() as connection:
             row = connection.execute(
-                select(runs).where(runs.c.id == run_id)
+                select(runs).where(runs.c.id == run_id,
+                                   runs.c.user_id == user_id if user_id else True)
             ).mappings().one_or_none()
             return _record(row) if row is not None else None
 
-    def retry(self, run_id: UUID, request_id: UUID) -> RunRecord:
+    def retry(self, run_id: UUID, request_id: UUID, *, user_id: UUID | None = None) -> RunRecord:
         with self.engine.begin() as connection:
-            original = _require_run(connection, run_id)
+            original = connection.execute(
+                select(runs).where(runs.c.id == run_id,
+                                   runs.c.user_id == user_id if user_id else True).with_for_update()
+            ).mappings().one_or_none()
+            if original is None:
+                raise RunNotFound(run_id)
             if original["status"] != RunStatus.FAILED:
                 raise RunConflict("run is not failed")
             existing = connection.execute(
@@ -96,7 +103,7 @@ class PostgresRunStore:
             if existing is not None:
                 return _record(existing)
             record = _create_run(connection, RunInput.model_validate(original["input"]),
-                                 retry_of_run_id=run_id, request_id=request_id)
+                                 user_id=original["user_id"], retry_of_run_id=run_id, request_id=request_id)
         self._notify(record)
         return record
 
