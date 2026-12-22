@@ -49,3 +49,7 @@ with closing(provider.stream(request)) as events:
 | 缺少密钥、模型或无效服务地址 | `failure` | `configuration_error` |
 
 收到部分输出后发生故障必须报告失败。`safe_retry` 仅提供给上层现有重试机制使用。`blocked` 分类保留给后续能明确识别的外部条件。
+
+## 验收结果
+
+使用 PostgreSQL 16、Redis 7.4 和 Python 3.12 执行完整测试套件，74 项全部通过，无跳过项。覆盖模型替身测试、确定性任务、存储、API、投递器、Worker 及端到端故障恢复。`pip check` 通过。真实模型验证命令作为可选项，未在本次离线验收中执行。
