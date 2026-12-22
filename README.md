@@ -126,3 +126,29 @@ docker stop agent-platform-postgres agent-platform-redis
 架构选项、开发顺序与依赖见 [MVP 实施计划](tasks/plan.md)，每个模块的验收标准见 [任务清单](tasks/todo.md)，API、Run 生命周期和存储接口见 [T01 共享契约](tasks/contracts.md)。
 
 本地配置、访问令牌、运行数据及生成文件不得提交。示例配置只使用占位值。
+
+## T06 模型流式调用
+
+在 `.env` 中配置 OpenAI-compatible 服务，`BASE_URL` 指向 API 根路径（例如 `https://api.openai.com/v1`）。适配器自动追加 `/chat/completions`。
+
+```dotenv
+AGENT_MODEL_BASE_URL=https://api.openai.com/v1
+AGENT_MODEL_API_KEY=
+AGENT_MODEL_MODEL=
+AGENT_MODEL_TIMEOUT_SECONDS=60
+AGENT_MODEL_INCLUDE_USAGE=true
+```
+
+设置真实密钥和服务支持的模型名后，可以独立验证模型流式输出（会产生真实模型请求及潜在费用）：
+
+```powershell
+.venv\Scripts\python.exe -m agent_platform.models "请用一句话介绍你自己"
+```
+
+默认配置缺少密钥或模型名时，命令会报告配置错误。离线测试不依赖真实模型或密钥：
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_model_provider.py -q
+```
+
+模型契约和失败分类见 [T06 模型接口](tasks/t06-model-provider.md)。

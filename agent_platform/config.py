@@ -1,5 +1,5 @@
 """Shared process configuration."""
-from pydantic import Field, PositiveInt
+from pydantic import Field, PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,3 +13,13 @@ class Settings(BaseSettings):
     lease_seconds: PositiveInt = 60
     retry_delay_seconds: PositiveInt = 30
     max_attempts: PositiveInt = 3
+
+
+class ModelSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="AGENT_MODEL_", extra="ignore")
+
+    base_url: str = "https://api.openai.com/v1"
+    api_key: SecretStr = SecretStr("")
+    model: str = ""
+    timeout_seconds: PositiveInt = 60
+    include_usage: bool = True
