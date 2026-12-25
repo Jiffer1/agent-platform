@@ -53,7 +53,11 @@ def test_atomic_submission_pagination_and_isolation(client, engine, monkeypatch)
     assert sorted(r.status_code for r in responses) == [202, 409]
     submit(client, second, "separate")
     assert count(engine, runs) == count(engine, outbox) == 2
+    cache.setex.assert_not_called()
+    cache.reset_mock()
     assert len(history(client, first)) == 1
+    cache.get.assert_not_called()
+    cache.setex.assert_not_called()
     assert client.post("/auth/register", json={"username": "other", "password": "otherpass"}).status_code == 201
     assert client.get("/conversations").json() == []
     assert client.get(first).status_code == client.get(first + "/messages").status_code == 404

@@ -65,8 +65,7 @@ def detail(cid: UUID, request: Request, user: CurrentUser):
 def messages(cid: UUID, request: Request, user: CurrentUser, offset: int = Query(0, ge=0),
              limit: int = Query(50, ge=1, le=100)):
     with request.app.state.run_store.engine.connect() as conn:
-        chat = owned(conn, cid, user.id)
-        successful_history(conn, request.app.state, cid, user.id, chat["version"])
+        owned(conn, cid, user.id)
         return conn.execute(text("""
             SELECT m.seq,m.role,m.content,m.created_at,r.id AS run_id,r.status,r.error,
                 m.run_id AS original_run_id
@@ -81,13 +80,16 @@ def messages(cid: UUID, request: Request, user: CurrentUser, offset: int = Query
 def successful_history(conn, state, cid, owner, version):
     # A version change invalidates every earlier key, including late cache fills.
     key = f"history:{owner}:{cid}:{version}"
+    cache_available = True
     try:
         raw = state.cache.get(key)
         if raw:
             items = json.loads(raw)
             if isinstance(items, list):
                 return [ModelMessage.model_validate(item) for item in items]
-    except (RedisError, ValueError, TypeError):
+    except RedisError:
+        cache_available = False
+    except (ValueError, TypeError):
         pass
     rows = conn.execute(text("""
         SELECT u.content,a.content FROM messages a JOIN messages u
@@ -96,6 +98,8 @@ def successful_history(conn, state, cid, owner, version):
     """), dict(id=cid, version=version))
     history = [ModelMessage(role=role, content=value) for pair in rows
                for role, value in zip(("user","assistant"), pair)]
+    if not cache_available:
+        return history
     try:
         state.cache.setex(key, state.event_settings.history_ttl_seconds,
                           json.dumps([m.model_dump() for m in history]))
